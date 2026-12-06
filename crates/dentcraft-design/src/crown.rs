@@ -702,12 +702,27 @@ fn polar_offset_margin(
         if rays_hit.iter().any(|r| r.0.is_nan() || r.0 <= 0.0) {
             return Err(DesignError::UnsupportedCrownOutline);
         }
-        let base: Vec<f64> = rays_hit.iter().map(|r| r.0).collect();
+        let fall = mean_radius * TAU / rays as f64;
+        let blur = |values: &[f64], k: usize| {
+            0.25 * values[wrap(k as isize - 1)]
+                + 0.5 * values[k]
+                + 0.25 * values[wrap(k as isize + 1)]
+        };
+        // Axial low-pass with `sigma` mm of arc (σ² = iterations / 2 rays²).
+        let mut height: Vec<f64> = rays_hit.iter().map(|r| r.1).collect();
+        for _ in 0..(2.0 * (sigma / fall).powi(2)).clamp(4.0, 40000.0) as usize {
+            height = (0..rays).map(|k| blur(&height, k)).collect();
+        }
+        // Where smoothing lifts or lowers the ledge off the margin, the cap
+        // beside it is held to the thicker ramp target: widen the ledge by
+        // half the axial shift (the ramp's slope) so it can carry it.
+        let base: Vec<f64> = (0..rays)
+            .map(|k| rays_hit[k].0 + 0.5 * (height[k] - rays_hit[k].1).abs())
+            .collect();
         // Least upper envelope whose radius changes by at most 1 mm per mm of
         // arc: a margin that climbs an axial wall (a steep radial step in
         // projection) becomes a ramp the cap can follow without folding.
-        let fall = mean_radius * TAU / rays as f64;
-        let mut floor = base.clone();
+        let mut floor = base;
         for _ in 0..2 {
             for k in 0..rays {
                 let previous = floor[wrap(k as isize - 1)] - fall;
@@ -718,35 +733,12 @@ fn polar_offset_margin(
                 floor[k] = floor[k].max(next);
             }
         }
-        let blur = |values: &[f64], k: usize| {
-            0.25 * values[wrap(k as isize - 1)]
-                + 0.5 * values[k]
-                + 0.25 * values[wrap(k as isize + 1)]
-        };
-        // Gaussian-like low-pass, σ ≈ 0.5 mm of arc (σ² = iterations / 2 rays²).
+        // Radial low-pass, σ ≈ 0.5 mm of arc, never inside the envelope.
         let iterations = (2.0 * (0.5 / fall).powi(2)).clamp(4.0, 4096.0) as usize;
         let mut radius = floor.clone();
-        let mut height: Vec<f64> = rays_hit.iter().map(|r| r.1).collect();
         for _ in 0..iterations {
             radius = (0..rays).map(|k| blur(&radius, k).max(floor[k])).collect();
         }
-        for _ in 0..(2.0 * (sigma / fall).powi(2)).clamp(4.0, 40000.0) as usize {
-            height = (0..rays).map(|k| blur(&height, k)).collect();
-        }
-        // Where smoothing lifts or lowers the ledge off the margin, the cap
-        // beside it is held to the thicker ramp target: widen the ledge by
-        // half the axial shift (the ramp's slope) so it can carry it.
-        let shift: Vec<f64> = (0..rays)
-            .map(|k| 0.5 * (height[k] - rays_hit[k].1).abs())
-            .collect();
-        let radius: Vec<f64> = (0..rays)
-            .map(|k| {
-                radius[k]
-                    + (-2..=2)
-                        .map(|d| shift[wrap(k as isize + d)])
-                        .fold(0.0, f64::max)
-            })
-            .collect();
         let offset2d: Vec<DVec2> = (0..rays).map(|k| ray(k) * radius[k]).collect();
         let clear = (0..rays).all(|k| {
             line_distance(offset2d[k]).min(line_distance(
@@ -2238,8 +2230,8 @@ mod tests {
     /// along the outline, which the mitred offset rejects, and a margin that
     /// climbs 2.4 mm up an axial wall while its projection steps 1.4 mm
     /// inward over 5° of arc. The smooth ledge keeps the full clearance from
-    /// every margin point, is star-shaped, and its radius changes by little more
-    /// than 1 mm per mm of arc.
+    /// every margin point, is star-shaped, and its radius changes by at most
+    /// about 1 mm per mm of arc.
     #[test]
     fn smooth_ledge_handles_notches_and_climbing_margins() {
         let polar = Polar {
