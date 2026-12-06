@@ -91,6 +91,63 @@ fn distance_map_sphere_plane_and_invalid_queries() {
 }
 
 #[test]
+fn open_patch_facing_away_is_not_a_penetration() {
+    // A gingiva-like patch beside a closed sphere, its normals pointing away
+    // from the sphere: the normal alone would call every sphere point behind it.
+    let sphere = TriMesh::uv_sphere(1.0, 64, 32);
+    let vertices: Vec<_> = (0..sphere.positions.len() as u32).collect();
+    let away = plane(DVec3::X * 1.3, DVec3::X, 3.0);
+    let map = signed_distance_map(&sphere, &vertices, &away, &Bvh::build(&away));
+    let min = map.iter().copied().fold(f64::INFINITY, f64::min);
+    assert!((min - 0.3).abs() < 0.001, "gap {min}");
+    // A patch facing the sphere and cutting 0.3 mm into it still penetrates.
+    let cutting = plane(DVec3::X * 0.7, -DVec3::X, 3.0);
+    let map = signed_distance_map(&sphere, &vertices, &cutting, &Bvh::build(&cutting));
+    let min = map.iter().copied().fold(f64::INFINITY, f64::min);
+    assert!((min + 0.3).abs() < 0.005, "penetration {min}");
+    assert!(map.iter().all(|&d| d > -0.31));
+    // An open crown keeps the plain normal sign.
+    let mut open = sphere.clone();
+    open.triangles.pop();
+    let map = signed_distance_map(&open, &vertices, &away, &Bvh::build(&away));
+    assert!(map.iter().all(|&d| d < 0.0));
+}
+
+#[test]
+fn neighbour_patch_with_flipped_normals_is_reached() {
+    let (die, inner, mut crown, params) = scene();
+    let outer = &crown.mesh.positions[inner.mesh.positions.len()..];
+    let right = outer.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
+    let top = outer.iter().map(|p| p.z).fold(f64::NEG_INFINITY, f64::max);
+    // Open mesial patch 0.4 mm away, wound so its normals face away from the
+    // crown, and an antagonist plane facing up, away from the crown, too.
+    let mesial = plane(DVec3::new(right + 0.4, 0.0, 3.0), DVec3::X, 6.0);
+    let antagonist = plane(DVec3::Z * (top + 0.3), DVec3::Z, 20.0);
+    let report = adapt_to_neighbours(
+        &mut crown,
+        &inner,
+        &params,
+        &AdaptParams::default(),
+        Some(&mesial),
+        None,
+        Some(&antagonist),
+    )
+    .unwrap();
+    eprintln!("flipped patch: {report:?}");
+    // Normals facing away read as a penetration of the whole crown; now the
+    // crown grows to touch. Only the normal tells a light overlap apart, so a
+    // fully flipped patch stops at contact instead of -0.02.
+    let mesial_contact = report.mesial_contact.unwrap();
+    assert!(
+        (-0.025..=0.005).contains(&mesial_contact),
+        "{mesial_contact}"
+    );
+    assert!((report.min_occlusal_distance.unwrap() - 0.3).abs() <= 0.005);
+    assert!(report.thickness_ok);
+    verification::verify(&crown, &inner, &die, &params);
+}
+
+#[test]
 fn scene_contacts_and_grid_thickness() {
     let (die, inner, mut crown, params) = scene();
     let before = crown.mesh.positions.clone();

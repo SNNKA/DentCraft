@@ -8,6 +8,15 @@ use std::sync::Arc;
 #[path = "margin_smooth.rs"]
 mod smooth;
 
+/// A radial ray from inside the stump that first meets the scan this far
+/// away has crossed a neighbouring tooth's body (see `wall_outline`).
+const FUSED_REACH_MM: f64 = 10.0;
+/// Depth steps (0.25 mm each) of such rays a fused contact spans; a single
+/// ray slipping through a ragged scan hole at the margin is not one.
+const FUSED_BAND_STEPS: usize = 3;
+/// Detection stage reported when the stump is fused to a neighbour: final,
+/// since no pass or centre can find a margin between fused teeth.
+const FUSED_STAGE: &str = "the stump wall opens into a neighbouring tooth (fused contact)";
 /// How far a followed curve may stray from a scan vertex before coming back to
 /// it and still count as noise around that vertex rather than touching itself.
 const FOLLOW_EXCURSION_MM: f64 = 0.5;
@@ -570,6 +579,9 @@ impl MarginTracer {
             };
             let enclose = recentre.then_some(clicked);
             match self.propose_with_wall(center, enclose, axis, &component, wall) {
+                Err(DesignError::MarginDetect { stage }) if stage == FUSED_STAGE => {
+                    return Err(DesignError::MarginDetect { stage });
+                }
                 Err(error @ DesignError::MarginDetect { .. }) => {
                     first_error.get_or_insert(error);
                 }
@@ -849,9 +861,11 @@ impl MarginTracer {
             if band.is_none() {
                 let angle = TAU * (index as f64 + 0.5) / SECTORS as f64;
                 let radial = u * angle.cos() + v * angle.sin();
-                if let Some((wall_radius, top, bottom)) =
-                    self.wall_outline(center, axis, radial, depth_limit, wall)
-                {
+                let outline = self.wall_outline(center, axis, radial, depth_limit, wall);
+                if outline.is_some_and(|o| o.3) {
+                    return Err(DesignError::MarginDetect { stage: FUSED_STAGE });
+                }
+                if let Some((wall_radius, top, bottom, _)) = outline {
                     sector.retain(|&(_, r, d)| r <= wall_radius + 1.1 && d >= top && d <= bottom);
                 } else {
                     // No stump wall seen in this direction: a ragged gap or a
@@ -899,6 +913,13 @@ impl MarginTracer {
     /// which starts at four consecutive hits within the `wall` bounds.
     /// Once the radial profile flares away from its recent wall slope, allow
     /// only the outer millimetre of that turn, not a later gingival crest.
+    /// The last field is true when, between the wall's top and bottom, the
+    /// ray leaves through the wall and first meets the scan beyond
+    /// [`FUSED_REACH_MM`] from inside, on a surface facing away from the stump,
+    /// over at least [`FUSED_BAND_STEPS`] depths more than 1 mm above the bottom:
+    /// a contact fused to a neighbour leaves no wall there, and the ray crosses
+    /// the neighbour's body to its far side. A ray escaping through a scan hole
+    /// meets the outside of the next surface instead and does not count.
     fn wall_outline(
         &self,
         center: DVec3,
@@ -906,7 +927,8 @@ impl MarginTracer {
         radial: DVec3,
         limit: f64,
         (max_axial, min_radial): (f64, f64),
-    ) -> Option<(f64, f64, f64)> {
+    ) -> Option<(f64, f64, f64, bool)> {
+        let mut far = Vec::new();
         let mut wall = Vec::new();
         for step in 1..=(limit / 0.25) as usize {
             let depth = step as f64 * 0.25;
@@ -918,6 +940,9 @@ impl MarginTracer {
                 .triangle_cross(hit.triangle as usize)
                 .normalize_or_zero();
             let r = hit.t;
+            if r >= FUSED_REACH_MM && normal.dot(radial) > 0.0 {
+                far.push(depth);
+            }
             if !(0.3..8.0).contains(&r) {
                 continue;
             }
@@ -942,7 +967,12 @@ impl MarginTracer {
             }
             radius = p.1;
         }
-        Some((radius, end.0 + 0.5, bottom))
+        let top = end.0 + 0.5;
+        // A contact sits above the margin; a scan hole reaching the margin
+        // from the interproximal gap below is not one.
+        let contact_band = top..bottom - 1.0;
+        let fused = far.iter().filter(|d| contact_band.contains(d)).count() >= FUSED_BAND_STEPS;
+        Some((radius, top, bottom, fused))
     }
 
     /// A barrier loop that follows an existing closed curve on the scan, such as a
@@ -2415,6 +2445,49 @@ mod tests {
             }
         }
         die
+    }
+
+    #[test]
+    fn propose_refuses_a_stump_fused_to_its_neighbour() {
+        let die = prepared_tooth(&ToothParams::default()).unwrap();
+        assert_eq!(die.axis, DVec3::Z);
+        let window = |p: DVec3| p.x > 0.0 && p.y.abs() < 2.0 && (9.0..10.5).contains(&p.z);
+        // The contact leaves a hole in the stump wall, open into the
+        // neighbour's body: a box without its near face, 14 mm across.
+        let mut mesh = die.mesh.clone();
+        mesh.triangles.retain(|t| {
+            let c = t.iter().map(|&v| mesh.positions[v as usize]).sum::<DVec3>() / 3.0;
+            !window(c)
+        });
+        let corner = |i: u32| {
+            DVec3::new(
+                if i & 1 == 0 { 2.0 } else { 14.0 },
+                if i & 2 == 0 { -2.0 } else { 2.0 },
+                if i & 4 == 0 { 9.0 } else { 10.5 },
+            )
+        };
+        let base = mesh.positions.len() as u32;
+        mesh.positions.extend((0..8).map(corner));
+        // All faces but x = 2 (corners 0, 2, 4, 6).
+        for t in [
+            [1, 3, 5],
+            [3, 7, 5],
+            [0, 1, 4],
+            [1, 5, 4],
+            [2, 6, 3],
+            [3, 6, 7],
+            [0, 2, 1],
+            [1, 2, 3],
+            [4, 5, 6],
+            [5, 7, 6],
+        ] {
+            mesh.triangles.push(t.map(|v| base + v));
+        }
+        let tracer = MarginTracer::new(Arc::new(mesh)).unwrap();
+        assert_eq!(
+            tracer.propose(die.axis * 12.0, die.axis),
+            Err(DesignError::MarginDetect { stage: FUSED_STAGE })
+        );
     }
 
     #[test]

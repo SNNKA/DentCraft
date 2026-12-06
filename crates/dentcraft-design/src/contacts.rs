@@ -1,10 +1,17 @@
 //! Compactly supported contact adjustment, in mm, of crowns made by `build_crown`.
 //!
-//! Signed distances use the closest triangle's outward normal, for both closed
-//! teeth and open scans: the back side is negative. This is a local oriented
-//! surface distance, not a winding-number solid classification. Open scan edges
-//! and inconsistent winding consequently cannot define a global inside/outside.
-//! Supply consistently outward-oriented scans covering the contact region.
+//! A signed distance is negative only when two things agree: the closest
+//! triangle's normal puts the crown point behind the other scan, and the
+//! closest point of that scan lies inside the closed crown (ray parity). The
+//! normal alone is unreliable on open scans: a contact patch that also holds
+//! gingiva, a scan edge or a flipped triangle faces away from the crown and
+//! reported false penetrations of 1–2 mm. Without the scan reaching into the
+//! crown there is no penetration, whatever its normals say. When it does reach
+//! in at least a quarter as deep as the crown point is from it, the normal
+//! picks which side of the scan the crown point is on. This assumes
+//! penetrations shallower than about three quarters of the other surface's
+//! curvature radius.
+//! If the crown mesh is not closed, only the normal sign is available.
 
 use dentcraft_mesh::{Bvh, TriMesh};
 use glam::DVec3;
@@ -59,7 +66,73 @@ pub struct AdaptReport {
     pub thickness_ok: bool,
 }
 
-fn distance(point: DVec3, other: &TriMesh, bvh: &Bvh) -> (f64, DVec3) {
+/// A closed, consistently oriented mesh that can classify points as inside.
+struct Solid<'a> {
+    mesh: &'a TriMesh,
+    bvh: Bvh,
+    lo: DVec3,
+    hi: DVec3,
+}
+
+impl<'a> Solid<'a> {
+    fn new(mesh: &'a TriMesh) -> Option<Self> {
+        if !mesh.is_closed() || !mesh.is_consistently_oriented() {
+            return None;
+        }
+        let bounds = mesh.bounds()?;
+        Some(Self {
+            mesh,
+            bvh: Bvh::build(mesh),
+            lo: bounds.min,
+            hi: bounds.max,
+        })
+    }
+
+    /// Whether `q`, the scan point closest to a crown point `depth` away, is a
+    /// penetration seen from that crown point: inside the crown and at least a
+    /// quarter of `depth` below its surface. Shallow penetrations meet this
+    /// (the scan lies about `depth` inside, under the crown point); a crown
+    /// point across the crown whose projection lands in a small overlap does
+    /// not, as that overlap is only shallowly inside.
+    fn holds(&self, q: DVec3, depth: f64) -> bool {
+        self.contains(q)
+            && self
+                .bvh
+                .closest_point(self.mesh, q)
+                .is_some_and(|c| c.distance >= 0.25 * depth)
+    }
+
+    /// Majority vote of crossing parity along three skew rays.
+    fn contains(&self, p: DVec3) -> bool {
+        if !p.cmpge(self.lo).all() || !p.cmple(self.hi).all() {
+            return false;
+        }
+        const DIRECTIONS: [DVec3; 3] = [
+            DVec3::new(0.577, 0.578, 0.577),
+            DVec3::new(-0.62, 0.21, 0.755),
+            DVec3::new(0.13, -0.81, -0.57),
+        ];
+        DIRECTIONS
+            .iter()
+            .filter(|&&dir| {
+                let mut from = p;
+                let mut crossings = 0;
+                while let Some(hit) = self.bvh.raycast(self.mesh, from, dir) {
+                    crossings += 1;
+                    from = hit.point + dir * 1e-7;
+                    if crossings > 1000 {
+                        break;
+                    }
+                }
+                crossings % 2 == 1
+            })
+            .count()
+            >= 2
+    }
+}
+
+/// Signed distance and its gradient. See the module documentation for the sign.
+fn distance(point: DVec3, other: &TriMesh, bvh: &Bvh, solid: Option<&Solid>) -> (f64, DVec3) {
     let Some(hit) = bvh.closest_point(other, point) else {
         return (f64::NAN, DVec3::ZERO);
     };
@@ -67,7 +140,12 @@ fn distance(point: DVec3, other: &TriMesh, bvh: &Bvh) -> (f64, DVec3) {
         .triangle_cross(hit.triangle as usize)
         .normalize_or_zero();
     let delta = point - hit.point;
-    let sign = if delta.dot(normal) < 0.0 { -1.0 } else { 1.0 };
+    let behind = delta.dot(normal) < 0.0;
+    let sign = if behind && solid.is_none_or(|s| s.holds(hit.point, hit.distance)) {
+        -1.0
+    } else {
+        1.0
+    };
     let gradient = if hit.distance > 1e-12 {
         delta * (sign / hit.distance)
     } else {
@@ -76,8 +154,10 @@ fn distance(point: DVec3, other: &TriMesh, bvh: &Bvh) -> (f64, DVec3) {
     (hit.distance * sign, gradient)
 }
 
-/// Distances in the order of `vertices`. Uses closest-face normal signs (see
-/// module documentation). `other_bvh` must have been built on unmodified `other`.
+/// Distances in the order of `vertices`. When `crown` is closed and
+/// consistently oriented the sign also needs `other` to reach inside it (see
+/// the module documentation); otherwise it is the closest-face normal sign.
+/// `other_bvh` must have been built on unmodified `other`.
 /// This infallible API returns NaN for an invalid index/nonfinite query or an
 /// empty/invalid other mesh; an empty vertex selection returns an empty vector.
 pub fn signed_distance_map(
@@ -89,12 +169,17 @@ pub fn signed_distance_map(
     if validate_mesh(other).is_err() {
         return vec![f64::NAN; vertices.len()];
     }
+    let solid = if vertices.is_empty() || validate_mesh(crown).is_err() {
+        None
+    } else {
+        Solid::new(crown)
+    };
     vertices
         .par_iter()
         .map(|&v| {
             crown.positions.get(v as usize).map_or(f64::NAN, |&p| {
                 if p.is_finite() {
-                    distance(p, other, other_bvh).0
+                    distance(p, other, other_bvh, solid.as_ref()).0
                 } else {
                     f64::NAN
                 }
@@ -308,7 +393,7 @@ struct ContactField {
 }
 
 impl Scan<'_> {
-    fn inspect(&mut self, outer: &TriMesh, locked: &[bool]) -> ContactField {
+    fn inspect(&mut self, outer: &TriMesh, locked: &[bool], solid: &Solid) -> ContactField {
         self.vertices
             .resize(outer.positions.len(), (DVec3::NAN, (f64::NAN, DVec3::ZERO)));
         self.vertices
@@ -316,7 +401,7 @@ impl Scan<'_> {
             .zip(&outer.positions)
             .for_each(|(cached, &p)| {
                 if cached.0 != p {
-                    *cached = (p, distance(p, self.mesh, &self.bvh));
+                    *cached = (p, distance(p, self.mesh, &self.bvh, Some(solid)));
                 }
             });
         let queries: Vec<_> = self.vertices.iter().map(|v| v.1).collect();
@@ -327,6 +412,9 @@ impl Scan<'_> {
         self.faces.resize(outer.triangles.len(), None);
         // Cache validity depends on positions only: the other scan and target
         // stay fixed, and closest-point gradients do not use crown normals.
+        // The inside test does see the whole crown, but a sample's closest
+        // scan point is close to the sample, so moves elsewhere rarely change
+        // its sign; the final report clears the caches and measures afresh.
         self.faces
             .par_iter_mut()
             .zip(&outer.triangles)
@@ -339,7 +427,7 @@ impl Scan<'_> {
                 let mut minimum = f64::INFINITY;
                 for w in face_samples(p) {
                     let point = p[0] * w[0] + p[1] * w[1] + p[2] * w[2];
-                    let (d, gradient) = distance(point, self.mesh, &self.bvh);
+                    let (d, gradient) = distance(point, self.mesh, &self.bvh, Some(solid));
                     minimum = minimum.min(d);
                     let missing = self.target - d;
                     if missing <= 0.0001 {
@@ -388,12 +476,13 @@ impl Scan<'_> {
         original: &TriMesh,
         locked: &[bool],
         adapt: &AdaptParams,
+        solid: &Solid,
     ) -> Vec<DVec3> {
         let ContactField {
             queries,
             mut amounts,
             minimum,
-        } = self.inspect(outer, locked);
+        } = self.inspect(outer, locked, solid);
         let growing = self.grow && minimum > self.target + 0.0001;
         if growing
             && let Some((v, q)) = queries
@@ -401,9 +490,9 @@ impl Scan<'_> {
                 .enumerate()
                 .filter(|(v, _)| !locked[*v])
                 .min_by(|a, b| a.1.0.total_cmp(&b.1.0))
-            && q.0 - self.target <= adapt.max_move
         {
-            amounts[v] = q.0 - self.target;
+            // A gap wider than `max_move` still closes as far as allowed.
+            amounts[v] = (q.0 - self.target).min(adapt.max_move);
         }
         spread(&mut amounts, original, locked, adapt.influence_radius);
         amounts
@@ -423,7 +512,8 @@ impl Scan<'_> {
 /// Adapt the outer cap, preserving inner and cervical vertices bit-for-bit.
 /// Input must be an unmodified `build_crown` assembly for this `inner` (or an
 /// earlier adaptation). Invalid inputs/errors leave the entire crown unchanged.
-/// Unreachable or conflicting contacts retain their measured residual distances.
+/// Unreachable or conflicting contacts retain their measured residual distances;
+/// a proximal gap wider than `max_move` closes by `max_move`.
 /// A conservative line search stops at the first thickness/fold constraint;
 /// this does not promise a global optimum for mutually incompatible scans.
 #[allow(clippy::too_many_arguments)]
@@ -537,12 +627,16 @@ pub fn adapt_to_neighbours(
         })
         .collect();
 
+    // The current closed crown, whose inside decides penetration signs.
+    let mut closed = crown.mesh.clone();
     let mut thickness_ok = true;
     let mut minimum = initial.0;
     for _ in 0..8 {
         let mut progress = 0.0_f64;
         for scan in scans.iter_mut().flatten() {
-            let moves = scan.proposal(&outer, &original, &locked, adapt);
+            closed.positions[offset..].copy_from_slice(&outer.positions);
+            let solid = Solid::new(&closed).ok_or(DesignError::InvalidCrownSurface)?;
+            let moves = scan.proposal(&outer, &original, &locked, adapt, &solid);
             let previous = outer.positions.clone();
             let proposed: Vec<_> = previous
                 .iter()
@@ -612,9 +706,18 @@ pub fn adapt_to_neighbours(
     }
     check_faces(&outer, &reference, polar)?;
     check_crossings(&outer, &inner.mesh, &thickness.bvh, &edges, &inner_edges)?;
+    closed.positions[offset..].copy_from_slice(&outer.positions);
+    let solid = Solid::new(&closed).ok_or(DesignError::InvalidCrownSurface)?;
+    // Signs depend on the whole crown, so the report measures afresh.
     let distances: Vec<_> = scans
         .iter_mut()
-        .map(|s| s.as_mut().map(|s| s.inspect(&outer, &locked).minimum))
+        .map(|s| {
+            s.as_mut().map(|s| {
+                s.faces.clear();
+                s.vertices.clear();
+                s.inspect(&outer, &locked, &solid).minimum
+            })
+        })
         .collect();
     if scans.iter().zip(&distances).all(|(scan, measured)| {
         scan.as_ref().is_none_or(|s| {
