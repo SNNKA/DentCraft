@@ -80,4 +80,8 @@ pub enum DesignError {
     /// Adaptive sampling or clearance correction exceeded its bounded work budget.
     #[error("inner surface refinement or clearance correction did not converge")]
     RefinementLimit,
+    /// The caller raised the cancel flag of a cancellable computation
+    /// ([`crate::inner_surface_cancellable`]); no partial result is returned.
+    #[error("cancelled")]
+    Cancelled,
 }

@@ -29,7 +29,7 @@ pub use crown::{
     original_size_placement,
 };
 pub use error::DesignError;
-pub use inner::{InnerSurface, InnerSurfaceParams, inner_surface};
+pub use inner::{InnerSurface, InnerSurfaceParams, inner_surface, inner_surface_cancellable};
 pub use synthetic::{PreparedStump, StumpParams, prepared_stump};
 
 pub mod margin;
