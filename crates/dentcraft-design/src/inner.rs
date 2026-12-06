@@ -147,7 +147,33 @@ pub fn inner_surface(
         result.mesh.positions[i] = point;
         result.target_gaps[i] = target;
     }
-    correct_faces(&mut result, frame, &prep, mesh)?;
+    correct_faces(&mut result, frame, &prep, mesh, params.min_undercut_depth)?;
+    // Bound the result: no vertex may stand off the scan by more than its gap
+    // and MAX_LIFT_MM. The region is a fast first test; the whole scan (the
+    // region can stop short of a wall or the margin) settles the rest.
+    let allowance = params.cement_gap.max(params.seal_gap) + MAX_LIFT_MM;
+    let far: Vec<DVec3> = result.mesh.positions[result.boundary.len()..]
+        .par_iter()
+        .copied()
+        .filter(|&p| {
+            prep.bvh
+                .closest_point(&prep.mesh, p)
+                .is_none_or(|hit| hit.distance > allowance)
+        })
+        .collect();
+    if !far.is_empty() {
+        let scan = dentcraft_mesh::Bvh::build(mesh);
+        let lift = far
+            .par_iter()
+            .map(|&p| {
+                scan.closest_point(mesh, p)
+                    .map_or(f64::INFINITY, |hit| hit.distance)
+            })
+            .reduce(|| 0.0, f64::max);
+        if lift > allowance {
+            return Err(DesignError::InnerSurfaceLift { lift });
+        }
+    }
     // Certify the final assembly contract. Holes, disconnected islands, unused
     // vertices or a split/pinched margin must never escape as a successful
     // intaglio for crown assembly, including after clearance correction.
@@ -786,6 +812,39 @@ fn signed_clearance(point: DVec3, prep: &Region) -> (f64, DVec3) {
     (hit.distance * sign, gradient)
 }
 
+/// [`signed_clearance`] for the blocked-out die seen along `axis`. A point is
+/// inside only when the preparation also lies above it along the axis (the
+/// die itself or an overhang that blockout fills). A point that merely sits
+/// behind a face turned away from the axis (a fold, a reversed or grazing
+/// facet at the edge of the region) with nothing above it, and that lies
+/// mostly above its nearest surface point, is outside: raising
+/// it can never put prep surface below it, so treating it as inside would lift
+/// it along the axis without end.
+fn axial_clearance(point: DVec3, prep: &Region, axis: DVec3) -> (f64, DVec3) {
+    let (distance, gradient) = signed_clearance(point, prep);
+    // Only a point mostly above its nearest surface point: beside a one-sided
+    // wall (an open sheet of the scan) the far side stays inside.
+    if distance < 0.0
+        && (-gradient).dot(axis) > 0.5
+        && prep
+            .bvh
+            .raycast(&prep.mesh, point + axis * 1e-9, axis)
+            .is_none()
+    {
+        return (-distance, -gradient);
+    }
+    (distance, gradient)
+}
+
+/// Largest distance an intaglio vertex may keep from the scan beyond its own
+/// cement gap. Blockout keeps vertices on the first-hit envelope (bridging scan
+/// holes of a few millimetres), so only a runaway raise along the axis (a fold
+/// or reversed faces) gets here.
+const MAX_LIFT_MM: f64 = 3.0;
+
+/// Farthest [`correct_faces`] may raise a vertex off the scan beyond its gap.
+const MAX_RAISE_OFF_SCAN_MM: f64 = 1.5;
+
 /// Exact closest-point queries remove the ball stencil's normal-distance error.
 /// Newton steps use the local signed-distance gradient. Limit steps and recheck:
 /// at a line angle the nearest face can change. Heights never decrease.
@@ -795,7 +854,9 @@ fn clear_point(
     frame: Frame,
     prep: &Region,
 ) -> Result<DVec3, DesignError> {
-    clear_point_by(point, target, frame.w, &|p| signed_clearance(p, prep))
+    clear_point_by(point, target, frame.w, &|p| {
+        axial_clearance(p, prep, frame.w)
+    })
 }
 
 /// [`clear_point`] against any signed clearance with its gradient.
@@ -907,6 +968,7 @@ fn correct_faces(
     frame: Frame,
     prep: &Region,
     mesh: &TriMesh,
+    noise: f64,
 ) -> Result<(), DesignError> {
     let boundary = surface.boundary.len();
     // The scan patch around the margin, built at most once and only when a margin
@@ -914,6 +976,13 @@ fn correct_faces(
     // a lazy initialiser that runs parallel work inside the parallel round can be
     // re-entered on its own thread and deadlock.
     let mut scan: Option<Option<Region>> = None;
+    let whole = dentcraft_mesh::Bvh::build(mesh);
+    let scan_distance = |p: DVec3| {
+        whole
+            .closest_point(mesh, p)
+            .map_or(f64::INFINITY, |hit| hit.distance)
+    };
+    let mut held = vec![false; surface.mesh.positions.len()];
     let needs_scan = std::sync::atomic::AtomicBool::new(false);
     let planes = supporting_planes(prep);
     let vertex_planes: Vec<_> = surface
@@ -938,6 +1007,7 @@ fn correct_faces(
                 let points = ids.map(|i| surface.mesh.positions[i]);
                 let gaps = ids.map(|i| surface.target_gaps[i]);
                 let mut shifts = [0.0_f64; 3];
+                let mut noise_shifts = [0.0_f64; 3];
                 // Vertices included: a raise that cleared one sample can push a
                 // vertex alongside a leaning wall (a fold over a scan hole) back
                 // into the die; only a re-check catches that.
@@ -963,7 +1033,7 @@ fn correct_faces(
                     }) {
                         continue;
                     }
-                    if signed_clearance(point, prep).0 >= target - 0.0008 {
+                    if axial_clearance(point, prep, frame.w).0 >= target - 0.0008 {
                         continue;
                     }
                     let corrected = match clear_point(point, target, frame, prep) {
@@ -971,10 +1041,23 @@ fn correct_faces(
                         Err(error) => return Some(Err(error)),
                     };
                     let deficit = (corrected - point).dot(frame.w);
+                    // A shortfall within scan noise (a bump of a near-vertical
+                    // wall outside the margin's projection, which no raise of
+                    // a chord beside it clears) may not move held vertices:
+                    // they would climb the wall and stand off the die. When
+                    // every weighted movable vertex is held, it is accepted.
+                    let noisy = target - axial_clearance(point, prep, frame.w).0 <= noise;
+                    let free = |i: usize| ids[i] >= boundary && !(noisy && held[ids[i]]);
+                    if noisy
+                        && (0..3).all(|i| weights[i] == 0.0 || !free(i))
+                        && (0..3).any(|i| weights[i] > 0.0 && ids[i] >= boundary)
+                    {
+                        continue;
+                    }
                     let Some(raises) = fill_lowest(
                         points.map(|p| frame.height(p)),
                         weights,
-                        ids.map(|i| i >= boundary),
+                        [free(0), free(1), free(2)],
                         deficit,
                     ) else {
                         // The sample lies entirely on the exact margin boundary
@@ -987,14 +1070,14 @@ fn correct_faces(
                         // margin the region's nearest face can be further away
                         // than that, so judge the margin by the scan it lies on.
                         let tolerance = target - crate::SEAL_BAND_MM;
-                        if signed_clearance(point, prep).0 >= tolerance {
+                        if axial_clearance(point, prep, frame.w).0 >= tolerance {
                             continue;
                         }
                         match &scan {
                             None => needs_scan.store(true, std::sync::atomic::Ordering::Relaxed),
                             Some(scan) => {
                                 if scan.as_ref().is_some_and(|scan| {
-                                    signed_clearance(point, scan).0 >= tolerance
+                                    axial_clearance(point, scan, frame.w).0 >= tolerance
                                 }) {
                                     continue;
                                 }
@@ -1003,10 +1086,19 @@ fn correct_faces(
                         return Some(Err(DesignError::RefinementLimit));
                     };
                     for i in 0..3 {
-                        shifts[i] = shifts[i].max(raises[i]);
+                        let shift = if noisy {
+                            &mut noise_shifts
+                        } else {
+                            &mut shifts
+                        };
+                        shift[i] = shift[i].max(raises[i]);
                     }
                 }
-                shifts.iter().any(|&d| d > 0.0).then_some(Ok((ids, shifts)))
+                shifts
+                    .iter()
+                    .chain(&noise_shifts)
+                    .any(|&d| d > 0.0)
+                    .then_some(Ok((ids, shifts, noise_shifts)))
             })
             .collect::<Result<Vec<_>, DesignError>>();
         let corrections = match corrections {
@@ -1021,12 +1113,36 @@ fn correct_faces(
             return Ok(());
         }
         let mut raises = vec![0.0_f64; surface.mesh.positions.len()];
-        for (ids, shifts) in corrections {
+        let mut noise_raises = vec![0.0_f64; surface.mesh.positions.len()];
+        for (ids, shifts, noise_shifts) in corrections {
             for i in 0..3 {
                 raises[ids[i]] = raises[ids[i]].max(shifts[i]);
+                noise_raises[ids[i]] = noise_raises[ids[i]].max(noise_shifts[i]);
+            }
+        }
+        // A noise-level raise that would stand a vertex off the scan by more
+        // than its gap and MAX_RAISE_OFF_SCAN_MM climbs a wall it cannot clear:
+        // hold that vertex against noise-level shortfalls from now on.
+        let stand_off: Vec<bool> = noise_raises
+            .par_iter()
+            .enumerate()
+            .map(|(i, &raise)| {
+                raise > raises[i]
+                    && scan_distance(surface.mesh.positions[i] + frame.w * raise)
+                        > surface.target_gaps[i] + MAX_RAISE_OFF_SCAN_MM
+            })
+            .collect();
+        for (i, off) in stand_off.into_iter().enumerate() {
+            if off {
+                held[i] = true;
+            } else {
+                raises[i] = raises[i].max(noise_raises[i]);
             }
         }
         if raises.iter().all(|&d| d == 0.0) {
+            if held.iter().any(|&h| h) {
+                continue;
+            }
             return Ok(());
         }
         for (point, raise) in surface.mesh.positions.iter_mut().zip(raises) {
@@ -1159,6 +1275,40 @@ fn triangulate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Real-scan regression (veneer 11 on a Teeth3DS arch: intaglio vertices
+    /// raised to 106 mm): a point behind a face turned away from the axis,
+    /// with no preparation above it, must count as outside the blocked-out
+    /// die. A point under prep surface stays inside.
+    #[test]
+    fn faces_turned_away_from_the_axis_do_not_trap_points() {
+        let away = TriMesh::new(
+            vec![
+                DVec3::new(-1.0, -1.0, 0.0),
+                DVec3::new(1.0, -1.0, 0.0),
+                DVec3::new(0.0, 1.0, 0.0),
+            ],
+            vec![[0, 2, 1]],
+        );
+        let prep = Region::new(&away, &[0]).unwrap();
+        let above = DVec3::new(0.0, 0.0, 0.5);
+        assert!(signed_clearance(above, &prep).0 < 0.0);
+        let (distance, gradient) = axial_clearance(above, &prep, DVec3::Z);
+        assert!((distance - 0.5).abs() < 1e-12 && gradient.z > 0.0);
+        let below = DVec3::new(0.0, 0.0, -0.5);
+        assert!((axial_clearance(below, &prep, DVec3::Z).0 - 0.5).abs() < 1e-12);
+        // Facing the axis, the point below is under the die: inside.
+        let toward = TriMesh::new(away.positions.clone(), vec![[0, 1, 2]]);
+        let prep = Region::new(&toward, &[0]).unwrap();
+        assert!(axial_clearance(below, &prep, DVec3::Z).0 < 0.0);
+        // Clearing behind the turned-away face takes no raise at all.
+        let prep = Region::new(&away, &[0]).unwrap();
+        let cleared = clear_point_by(above, 0.05, DVec3::Z, &|p| {
+            axial_clearance(p, &prep, DVec3::Z)
+        })
+        .unwrap();
+        assert_eq!(cleared, above);
+    }
 
     #[test]
     fn cliff_roots_at_reserved_tail_do_not_invert_the_next_interval() {
@@ -1558,8 +1708,19 @@ mod tests {
             for weights in ALL_WEIGHTS {
                 let p = (0..3).map(|i| points[i] * weights[i]).sum::<DVec3>();
                 let g = (0..3).map(|i| gaps[i] * weights[i]).sum::<f64>();
-                assert!(signed_clearance(p, &closed).0 >= g - 0.001);
+                // A wall bump outside the margin's projection is cleared
+                // only within scan noise: the intaglio does not climb over it.
+                assert!(signed_clearance(p, &closed).0 >= g - params.min_undercut_depth);
             }
+        }
+        // Real-scan regression: chords beside the noisy wall once lifted
+        // vertices 7.6 mm off the die (above its top) to clear a 0.02 mm bump.
+        for &p in &result.mesh.positions {
+            let off = signed_clearance(p, &closed).0;
+            assert!(
+                off <= params.cement_gap + MAX_RAISE_OFF_SCAN_MM,
+                "{p} stands {off} mm off"
+            );
         }
     }
 

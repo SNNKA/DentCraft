@@ -627,6 +627,151 @@ fn offset_margin(
     Ok((offset3d, angles))
 }
 
+/// Smooth ledge loop for a scanned margin, on uniform polar rays.
+///
+/// The margin, densified to `thickness / 4`, is dilated by a disk of slightly
+/// more than `thickness`; each ray takes the outermost point of that dilation,
+/// so the loop keeps at least `thickness` from every margin point whatever the
+/// outline's notches, zig-zags or radial reversals. The radius is then raised
+/// to its least upper envelope changing by at most 1 mm per mm of arc and
+/// low-passed (σ ≈ 0.5 mm of arc) without ever moving inward; the axial
+/// coordinate, taken from the margin point that set the radius, is low-passed
+/// with `sigma` mm of arc, so a margin that climbs steeply becomes a ramp the
+/// band between margin and ledge takes up; where it does, the ledge widens by
+/// half the axial shift so the cap beside it can carry the ramped thickness
+/// target. The loop is star-shaped by
+/// construction. Its perpendicular clearance is certified at vertices and edge
+/// midpoints as in [`offset_margin`]; a failing certificate widens the dilation.
+fn polar_offset_margin(
+    margin: &[DVec3],
+    polar: Polar,
+    thickness: f64,
+    sigma: f64,
+) -> Result<(Vec<DVec3>, AngleLoop), DesignError> {
+    let flat = |p: DVec3| {
+        let d = p - polar.origin;
+        DVec2::new(d.dot(polar.x), d.dot(polar.y))
+    };
+    let n = margin.len();
+    let pts: Vec<DVec2> = margin.iter().map(|&p| flat(p)).collect();
+    let mut samples: Vec<(DVec2, f64)> = Vec::new();
+    for i in 0..n {
+        let (a, b) = (margin[i], margin[(i + 1) % n]);
+        let count = ((pts[i].distance(pts[(i + 1) % n]) / (0.25 * thickness)).ceil() as usize)
+            .clamp(1, 4096);
+        for s in 0..count {
+            let t = s as f64 / count as f64;
+            samples.push((
+                pts[i].lerp(pts[(i + 1) % n], t),
+                (a.lerp(b, t) - polar.origin).dot(polar.z),
+            ));
+        }
+    }
+    let rays = n.clamp(256, 1024);
+    let ray = |k: usize| DVec2::from_angle((k as f64 + 0.5) * TAU / rays as f64);
+    let mean_radius = pts.iter().map(|p| p.length()).sum::<f64>() / n as f64;
+    let wrap = |k: isize| k.rem_euclid(rays as isize) as usize;
+    let line_distance = |q: DVec2| {
+        (0..n)
+            .map(|i| {
+                let e = pts[(i + 1) % n] - pts[i];
+                let t = ((q - pts[i]).dot(e) / e.length_squared().max(1e-24)).clamp(0.0, 1.0);
+                q.distance(pts[i] + e * t)
+            })
+            .fold(f64::INFINITY, f64::min)
+    };
+    let mut pad = 1.02 * thickness;
+    for _ in 0..6 {
+        let rays_hit: Vec<(f64, f64)> = (0..rays)
+            .into_par_iter()
+            .map(|k| {
+                let u = ray(k);
+                samples
+                    .iter()
+                    .filter_map(|&(q, h)| {
+                        let across = q.perp_dot(u);
+                        (across.abs() <= pad)
+                            .then(|| (q.dot(u) + (pad * pad - across * across).sqrt(), h))
+                    })
+                    .fold(
+                        (f64::NEG_INFINITY, 0.0),
+                        |a, b| if b.0 > a.0 { b } else { a },
+                    )
+            })
+            .collect();
+        if rays_hit.iter().any(|r| r.0.is_nan() || r.0 <= 0.0) {
+            return Err(DesignError::UnsupportedCrownOutline);
+        }
+        let base: Vec<f64> = rays_hit.iter().map(|r| r.0).collect();
+        // Least upper envelope whose radius changes by at most 1 mm per mm of
+        // arc: a margin that climbs an axial wall (a steep radial step in
+        // projection) becomes a ramp the cap can follow without folding.
+        let fall = mean_radius * TAU / rays as f64;
+        let mut floor = base.clone();
+        for _ in 0..2 {
+            for k in 0..rays {
+                let previous = floor[wrap(k as isize - 1)] - fall;
+                floor[k] = floor[k].max(previous);
+            }
+            for k in (0..rays).rev() {
+                let next = floor[wrap(k as isize + 1)] - fall;
+                floor[k] = floor[k].max(next);
+            }
+        }
+        let blur = |values: &[f64], k: usize| {
+            0.25 * values[wrap(k as isize - 1)]
+                + 0.5 * values[k]
+                + 0.25 * values[wrap(k as isize + 1)]
+        };
+        // Gaussian-like low-pass, σ ≈ 0.5 mm of arc (σ² = iterations / 2 rays²).
+        let iterations = (2.0 * (0.5 / fall).powi(2)).clamp(4.0, 4096.0) as usize;
+        let mut radius = floor.clone();
+        let mut height: Vec<f64> = rays_hit.iter().map(|r| r.1).collect();
+        for _ in 0..iterations {
+            radius = (0..rays).map(|k| blur(&radius, k).max(floor[k])).collect();
+        }
+        for _ in 0..(2.0 * (sigma / fall).powi(2)).clamp(4.0, 40000.0) as usize {
+            height = (0..rays).map(|k| blur(&height, k)).collect();
+        }
+        // Where smoothing lifts or lowers the ledge off the margin, the cap
+        // beside it is held to the thicker ramp target: widen the ledge by
+        // half the axial shift (the ramp's slope) so it can carry it.
+        let shift: Vec<f64> = (0..rays)
+            .map(|k| 0.5 * (height[k] - rays_hit[k].1).abs())
+            .collect();
+        let radius: Vec<f64> = (0..rays)
+            .map(|k| {
+                radius[k]
+                    + (-2..=2)
+                        .map(|d| shift[wrap(k as isize + d)])
+                        .fold(0.0, f64::max)
+            })
+            .collect();
+        let offset2d: Vec<DVec2> = (0..rays).map(|k| ray(k) * radius[k]).collect();
+        let clear = (0..rays).all(|k| {
+            line_distance(offset2d[k]).min(line_distance(
+                (offset2d[k] + offset2d[(k + 1) % rays]) * 0.5,
+            )) >= thickness - 1e-9
+        });
+        if clear {
+            let offset3d = (0..rays)
+                .map(|k| {
+                    polar.origin
+                        + polar.z * height[k]
+                        + polar.x * offset2d[k].x
+                        + polar.y * offset2d[k].y
+                })
+                .collect();
+            let angles = (0..rays)
+                .map(|k| ((k as f64 + 0.5) * TAU / rays as f64, k as u32))
+                .collect();
+            return Ok((offset3d, angles));
+        }
+        pad *= 1.1;
+    }
+    Err(DesignError::UnsupportedMarginOffset { thickness })
+}
+
 /// Split only cervical edges, preserving the cap's connectivity and winding.
 fn refine_cervical(
     mesh: &mut TriMesh,
@@ -798,12 +943,49 @@ fn trim_cervical_skirt(
 /// and centroids, using exact BVH distances.
 /// Face samples use interpolated vertex normals. Iteration is bounded; an
 /// unmet target is an error, never a successful, under-thickness restoration.
+///
+/// The ledge is first the exact mitred offset of the margin. When that offset
+/// is rejected, or the cap fitted to it folds or cannot be thickened (a scanned
+/// margin with notches, zig-zags or sharp corners), assembly is retried once
+/// with [`polar_offset_margin`]: a smooth, star-shaped ledge sampled on uniform
+/// polar rays that still keeps at least `margin_thickness` from every point of
+/// the margin, at increasing axial smoothing, and the fitted band's displacement
+/// is relaxed harmonically. The certificates are the same for every attempt.
 pub fn build_crown(
     inner: &InnerSurface,
     template: &TriMesh,
     cervical: &[u32],
     placement: CrownPlacement,
     params: &CrownParams,
+) -> Result<Crown, DesignError> {
+    let mut result = assemble_crown(inner, template, cervical, placement, params, None);
+    for sigma in SMOOTH_LEDGE_SIGMAS {
+        match result {
+            Err(
+                DesignError::UnsupportedMarginOffset { .. }
+                | DesignError::UnsupportedCrownOutline
+                | DesignError::CrownIntersection
+                | DesignError::CrownThickness { .. },
+            ) => {
+                result = assemble_crown(inner, template, cervical, placement, params, Some(sigma));
+            }
+            _ => break,
+        }
+    }
+    result
+}
+
+/// Axial low-pass widths (mm of arc) of the smooth ledge, tried in turn: the
+/// ledge follows the margin as closely as the fitted cap allows.
+const SMOOTH_LEDGE_SIGMAS: [f64; 4] = [0.5, 1.0, 1.5, 2.0];
+
+fn assemble_crown(
+    inner: &InnerSurface,
+    template: &TriMesh,
+    cervical: &[u32],
+    placement: CrownPlacement,
+    params: &CrownParams,
+    smooth_ledge: Option<f64>,
 ) -> Result<Crown, DesignError> {
     validate_surface(template, cervical)?;
     let inner_edges = validate_surface(&inner.mesh, &inner.boundary)?;
@@ -851,7 +1033,11 @@ pub fn build_crown(
         .map(|v| inner.mesh.positions[v.1 as usize])
         .collect();
     let bvh = Bvh::build(&inner.mesh);
-    let (offset, offset_angles) = offset_margin(&margin, polar, params.margin_thickness)?;
+    let (offset, offset_angles) = if let Some(sigma) = smooth_ledge {
+        polar_offset_margin(&margin, polar, params.margin_thickness, sigma)?
+    } else {
+        offset_margin(&margin, polar, params.margin_thickness)?
+    };
     let center = centroid(template, cervical).unwrap();
     let mut outer = template.clone();
     for p in &mut outer.positions {
@@ -923,7 +1109,18 @@ pub fn build_crown(
     // bracketting cervical vertices, so L ≥ 2·|D_z| holds in between too.
     let spans: Vec<f64> = outer_angles
         .iter()
-        .map(|&(_, v)| (0.4 * height).max(2.0 * displacements[v as usize].dot(pz).abs()))
+        .map(|&(_, v)| {
+            let d = displacements[v as usize];
+            let span = (0.4 * height).max(2.0 * d.dot(pz).abs());
+            // A scanned margin's large radial pull needs a taller band too.
+            if smooth_ledge.is_some() {
+                span.max(2.0 * d.reject_from(pz).length())
+                    .min(0.9 * height)
+                    .max(2.0 * d.dot(pz).abs())
+            } else {
+                span
+            }
+        })
         .collect();
     let mut band_locks = locked.clone();
     for (i, p) in outer.positions.iter().enumerate() {
@@ -939,6 +1136,9 @@ pub fn build_crown(
         let w = 1.0 - smoothstep(((*p - base).dot(pz) / span).clamp(0.0, 1.0));
         displacements[i] = displacements[va].lerp(displacements[vb], t) * w;
         band_locks[i] = w == 0.0;
+    }
+    if smooth_ledge.is_some() {
+        relax_band(&outer, &mut displacements, &locked, &band_locks);
     }
     for (p, d) in outer.positions.iter_mut().zip(&displacements) {
         *p += d;
@@ -1030,6 +1230,43 @@ pub fn build_crown(
     })
 }
 
+/// Harmonic relaxation of the cervical band's displacement field. The exact
+/// cervical loop and everything beyond the band stay fixed; every free band
+/// vertex takes the mean displacement of its neighbours, so a margin that
+/// changes height or radius quickly around the axis spreads its shear over the
+/// band instead of twisting a narrow strip of faces.
+fn relax_band(mesh: &TriMesh, displacements: &mut [DVec3], locked: &[bool], band_locks: &[bool]) {
+    let n = mesh.positions.len();
+    let mut neighbours: Vec<Vec<u32>> = vec![Vec::new(); n];
+    for tri in &mesh.triangles {
+        for k in 0..3 {
+            let (a, b) = (tri[k] as usize, tri[(k + 1) % 3]);
+            if !neighbours[a].contains(&b) {
+                neighbours[a].push(b);
+                neighbours[b as usize].push(tri[k]);
+            }
+        }
+    }
+    let free: Vec<usize> = (0..n)
+        .filter(|&i| !locked[i] && !band_locks[i] && !neighbours[i].is_empty())
+        .collect();
+    for _ in 0..400 {
+        let next: Vec<DVec3> = free
+            .iter()
+            .map(|&i| {
+                neighbours[i]
+                    .iter()
+                    .map(|&j| displacements[j as usize])
+                    .sum::<DVec3>()
+                    / neighbours[i].len() as f64
+            })
+            .collect();
+        for (&i, d) in free.iter().zip(next) {
+            displacements[i] = d;
+        }
+    }
+}
+
 /// Project a cervical band's free vertices into the face half-spaces. With
 /// the other two corners fixed, both orientation and radial Jacobian are
 /// linear in the third corner. The complete original certificate is retained;
@@ -1093,6 +1330,21 @@ fn unfold_band(
         }
     }
     Err(DesignError::CrownIntersection)
+}
+
+/// Faces that [`check_faces`] rejects.
+fn folded_faces(mesh: &TriMesh, reference: &[DVec3], polar: Polar) -> Vec<usize> {
+    (0..reference.len())
+        .into_par_iter()
+        .filter(|&i| {
+            let cross = mesh.triangle_cross(i);
+            let [a, b, c] = mesh.triangle(i);
+            !cross.is_finite()
+                || cross.length_squared() < 1e-24
+                || cross.dot(reference[i]) <= 0.0
+                || cross.dot((a + b + c) / 3.0 - polar.origin + polar.z * 0.01) <= 0.0
+        })
+        .collect()
 }
 
 fn check_faces(mesh: &TriMesh, reference: &[DVec3], polar: Polar) -> Result<(), DesignError> {
@@ -1346,12 +1598,25 @@ fn thicken_pass(
                     previous[i] + directions[i] * steps[i]
                 };
             }
-            if check_faces(outer, reference, polar).is_ok() {
+            let folded = folded_faces(outer, reference, polar);
+            if folded.is_empty() {
                 accepted = true;
                 break;
             }
-            for step in &mut steps {
-                *step *= 0.5;
+            // Hold back only the vertices of faces that would fold; the rest
+            // of the correction proceeds. Halve everything when that frees
+            // nothing (a fold driven by vertices that are already still).
+            let mut held = false;
+            for &f in &folded {
+                for v in outer.triangles[f] {
+                    held |= steps[v as usize] != 0.0;
+                    steps[v as usize] = 0.0;
+                }
+            }
+            if !held {
+                for step in &mut steps {
+                    *step *= 0.5;
+                }
             }
         }
         let mut dirty = vec![false; previous.len()];
@@ -1966,6 +2231,77 @@ mod tests {
         let crown = build_crown(&inner, &template, &cervical, placement, &params)
             .unwrap_or_else(|e| panic!("zig-zag margin: {e:?}"));
         verify(&crown, &inner, &die, &params);
+    }
+
+    /// Real-scan regressions for the smooth polar ledge, on a 5 mm ring of
+    /// 444 margin points (a traced molar margin): a zig-zag that doubles back
+    /// along the outline, which the mitred offset rejects, and a margin that
+    /// climbs 2.4 mm up an axial wall while its projection steps 1.4 mm
+    /// inward over 5° of arc. The smooth ledge keeps the full clearance from
+    /// every margin point, is star-shaped, and its radius changes by little more
+    /// than 1 mm per mm of arc.
+    #[test]
+    fn smooth_ledge_handles_notches_and_climbing_margins() {
+        let polar = Polar {
+            origin: DVec3::ZERO,
+            x: DVec3::X,
+            y: DVec3::Y,
+            z: DVec3::Z,
+        };
+        let n = 444;
+        let ring = |radius: &dyn Fn(f64) -> f64, height: &dyn Fn(f64) -> f64| -> Vec<DVec3> {
+            (0..n)
+                .map(|i| {
+                    let a = i as f64 * TAU / n as f64;
+                    DVec3::new(radius(a) * a.cos(), radius(a) * a.sin(), height(a))
+                })
+                .collect()
+        };
+        // Every other point steps 0.16 mm back along the outline and 0.08 mm
+        // in: the trace doubles back on itself (a scan zig-zag).
+        let mut zigzag = ring(&|_| 5.0, &|_| 0.0);
+        for k in [101, 103] {
+            let p = zigzag[k];
+            let tangent = DVec3::new(-p.y, p.x, 0.0).normalize();
+            zigzag[k] = p - tangent * 0.16 - p.normalize() * 0.08;
+        }
+        let step = |a: f64| ((a - 2.2) / 0.09).clamp(0.0, 1.0);
+        let climbing = ring(&|a| 5.3 - 1.4 * step(a), &|a| -0.9 + 2.4 * step(a));
+        let t = 0.08;
+        let exact = offset_margin(&zigzag, polar, t).map(|_| ());
+        assert!(
+            matches!(exact, Err(DesignError::UnsupportedMarginOffset { .. })),
+            "{exact:?}"
+        );
+        for margin in [zigzag, climbing] {
+            for sigma in SMOOTH_LEDGE_SIGMAS {
+                let (ledge, angles) = polar_offset_margin(&margin, polar, t, sigma).unwrap();
+                assert_eq!(ledge.len(), angles.len());
+                assert!(angles.windows(2).all(|w| w[1].0 > w[0].0));
+                let flat = |p: DVec3| p.truncate();
+                for (k, q) in ledge.iter().enumerate() {
+                    let next = ledge[(k + 1) % ledge.len()];
+                    for sample in [*q, (*q + next) * 0.5] {
+                        let clearance = (0..n)
+                            .map(|i| {
+                                let (a, b) = (flat(margin[i]), flat(margin[(i + 1) % n]));
+                                let e = b - a;
+                                let u = ((flat(sample) - a).dot(e) / e.length_squared())
+                                    .clamp(0.0, 1.0);
+                                flat(sample).distance(a + e * u)
+                            })
+                            .fold(f64::INFINITY, f64::min);
+                        assert!(clearance >= t - 1e-9, "clearance {clearance}");
+                    }
+                    let arc = q.truncate().length() * TAU / ledge.len() as f64;
+                    let fall = q.truncate().length() - next.truncate().length();
+                    assert!(
+                        fall.abs() <= 1.05 * arc + 1e-9,
+                        "radius step {fall} over {arc}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

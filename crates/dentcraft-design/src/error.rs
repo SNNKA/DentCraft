@@ -70,6 +70,13 @@ pub enum DesignError {
         share * 100.0
     )]
     PrepFacesAway { share: f64 },
+    /// Clearance correction would leave the intaglio standing `lift` mm off the
+    /// preparation: an undercut, a fold or faces turned away along the insertion
+    /// axis that blockout cannot fill. Change the axis or the margin.
+    #[error(
+        "the inner surface would stand {lift:.2} mm off the preparation (undercut, fold or faces turned away along the insertion axis); change the axis or the margin"
+    )]
+    InnerSurfaceLift { lift: f64 },
     /// Adaptive sampling or clearance correction exceeded its bounded work budget.
     #[error("inner surface refinement or clearance correction did not converge")]
     RefinementLimit,
