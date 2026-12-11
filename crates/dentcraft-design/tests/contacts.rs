@@ -227,6 +227,13 @@ fn contact_band_closes_low_proximal_gaps() {
         assert!(gap(&crown, scan) >= reported - 1e-9, "{report:?}");
     }
     assert!(report.mesial_bulge > 0.0 && report.distal_bulge > 0.0);
+    // no vertex moves further than the bulge limit
+    assert!(
+        before
+            .iter()
+            .zip(&crown.mesh.positions)
+            .all(|(a, b)| a.distance(*b) <= band.max_bulge + 1e-9)
+    );
     // intaglio and the cervical loop stay bit-for-bit
     assert_eq!(&before[..offset], &crown.mesh.positions[..offset]);
     let loop_vertices = {

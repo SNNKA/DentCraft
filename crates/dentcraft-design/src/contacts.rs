@@ -779,7 +779,7 @@ pub struct ContactBand {
     pub width: f64,
     /// Axial span above the contact height over which the bulge fades out.
     pub fade: f64,
-    /// Largest displacement of the contact point.
+    /// Largest displacement of any vertex.
     pub max_bulge: f64,
 }
 
@@ -811,8 +811,8 @@ pub struct ContactBandReport {
 /// tooth: scaling the template does not move it and the compact bump of
 /// [`adapt_to_neighbours`] folds the steep band next to the locked loop. Here
 /// the emergence profile itself is reshaped: every outer vertex moves along
-/// its own ray from the certificate pole, outward by `A·a(arc)·h(height)` in
-/// the horizontal, where `h` rises by smoothstep from 0 on the cervical loop to
+/// its own unit ray from the certificate pole by `A·a(arc)·h(height)`, where
+/// `h` rises by smoothstep from 0 on the cervical loop to
 /// 1 at the contact height (where the neighbour comes closest to the axis near
 /// the crown's closest point) and falls back to 0 over `fade` above it, and `a`
 /// fades over `width` of arc around the axis. `A` is bisected until the
@@ -1022,22 +1022,15 @@ pub fn contact_band(
                     around * along
                 })
                 .collect();
-            // Each vertex moves along its own ray from the certificate pole,
-            // scaled so the horizontal part is `amount·weight`. Next to the
-            // locked loop band faces hold the pole almost in their plane; any
-            // other direction would flip them at the first micrometre.
+            // Each vertex moves `amount·weight` along its own unit ray from the
+            // certificate pole. Next to the locked loop band faces hold the
+            // pole almost in their plane; any other direction would flip them
+            // at the first micrometre. (Scaling the ray to a fixed horizontal
+            // part instead blows up next to the axis.)
             let pole = polar.origin - axis * 0.01;
             let rays: Vec<DVec3> = base
                 .iter()
-                .map(|&p| {
-                    let r = p - pole;
-                    let across = r.reject_from(axis).length();
-                    if across > 1e-6 {
-                        r / across
-                    } else {
-                        DVec3::ZERO
-                    }
-                })
+                .map(|&p| (p - pole).normalize_or_zero())
                 .collect();
             // Certified by the radial Jacobian alone: the reference of each
             // face is its own ray from the pole.
