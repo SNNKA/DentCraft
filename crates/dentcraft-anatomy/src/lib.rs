@@ -49,6 +49,20 @@
 //! | `height` | 0.5 – 2.0 | 1.0 |
 //! | `wear` | 0 – 1 | 0 |
 //! | `cusp_height` | 0.3 – 2.0 | 1.0 |
+//! | `groove_depth` | 0 – 2.5 | 1.0 |
+//! | `sharpness` | 0.5 – 2.0 | 1.0 |
+//!
+//! The switches `carabelli`, `mamelons` (default off) and `lower_second_premolar_three_cusps`
+//! (default on, Wheeler's most common form) pick anatomic variants.
+//!
+//! # Occlusal anatomy
+//!
+//! Posterior tables are built from cusp cones, each carrying a triangular ridge towards the
+//! centre of the table flanked by supplementary grooves, joined by marginal (and on upper
+//! molars oblique) ridges, cut by V-shaped developmental grooves that meet in pits. Wear
+//! lowers the relief and grinds the cusp tips into flat facets. Anteriors carry lingual
+//! marginal ridges, a cingulum and the lingual fossa; incisors optionally show three incisal
+//! mamelons, canines a cusp with mesial and distal cusp ridges and a lingual ridge.
 
 mod dimensions;
 mod library;
@@ -68,7 +82,7 @@ pub use user_library::{
 #[derive(Clone, Debug)]
 pub struct CrownTemplate {
     /// The anatomic crown from the CEJ to the occlusal surface, open at the cervical line,
-    /// smooth (~18k triangles), outward normals, no self-intersections by construction.
+    /// smooth (15–17.5k triangles), outward normals, no self-intersections by construction.
     pub mesh: TriMesh,
     /// The single boundary loop of `mesh`, ordered along the loop, starting at the mid-facial
     /// cervix (quadrants 1 and 3: counter-clockwise seen from the occlusal side; 2 and 4:
@@ -126,6 +140,19 @@ pub struct CrownParams {
     pub wear: f64,
     /// Cusp height factor (scales cusp relief over the fossa floor).
     pub cusp_height: f64,
+    /// Depth factor of the developmental and supplementary grooves and of the pits
+    /// (0 = no grooves).
+    pub groove_depth: f64,
+    /// Sharpness of the occlusal relief: higher narrows the grooves, crisps the ridges and the
+    /// cusp tips.
+    pub sharpness: f64,
+    /// Cusp of Carabelli on the mesiolingual cusp of upper first molars.
+    pub carabelli: bool,
+    /// Three mamelons on the incisal edge of incisors (young, unworn teeth).
+    pub mamelons: bool,
+    /// Lower second premolars in the three-cusp (Y groove) form; `false` gives the two-cusp
+    /// (H / U groove) form.
+    pub lower_second_premolar_three_cusps: bool,
 }
 
 impl Default for CrownParams {
@@ -136,6 +163,11 @@ impl Default for CrownParams {
             height: 1.0,
             wear: 0.0,
             cusp_height: 1.0,
+            groove_depth: 1.0,
+            sharpness: 1.0,
+            carabelli: false,
+            mamelons: false,
+            lower_second_premolar_three_cusps: true,
         }
     }
 }
@@ -156,6 +188,9 @@ impl CrownParams {
                 0.0
             },
             cusp_height: factor(self.cusp_height, 0.3, 2.0),
+            groove_depth: factor(self.groove_depth, 0.0, 2.5),
+            sharpness: factor(self.sharpness, 0.5, 2.0),
+            ..*self
         }
     }
 }

@@ -147,6 +147,7 @@ pub fn shape_params(a: &AnatomyDesign) -> ShapeParams {
         height: a.height,
         wear: a.wear,
         cusp_height: a.cusp_height,
+        ..ShapeParams::default()
     }
 }
 
@@ -860,6 +861,7 @@ mod tests {
                 height: 1.1,
                 wear: 0.3,
                 cusp_height: 0.8,
+                ..ShapeParams::default()
             }
         );
         // Shown values: factors as percent, the rotation in degrees.

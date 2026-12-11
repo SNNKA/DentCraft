@@ -12,16 +12,18 @@
 use crate::dimensions::dimensions;
 use crate::shape::{
     AnteriorField, BlobSpec, BuiltSurface, CuspSpec, DepressionSpec, Field, FieldCtx, GrooveSpec,
-    OutlineParams, PosteriorField, RidgeSpec, SurfaceRequest, SurfaceTuning, build_surface,
+    OutlineParams, PosteriorField, RidgeSpec, SurfaceRequest, SurfaceTuning, TAU, TubercleSpec,
+    build_surface,
 };
 use crate::{CrownLandmarks, CrownParams, CrownTemplate, CuspLandmark};
 use dentcraft_case::Fdi;
 use glam::DVec3;
 
 pub(crate) const COLUMNS: usize = 160;
-/// 60 row budget across the three segments share two rows, giving 58 rows and ~18.4k triangles.
-pub(crate) const ROW_BUDGET: usize = 60;
-pub(crate) const WALL_WEIGHT: f64 = 0.75;
+/// 62 row budget across the three segments share two rows, giving about 60 rows and ~19k
+/// triangles; the smooth wall is weighted down so the grooved table gets the rows.
+pub(crate) const ROW_BUDGET: usize = 62;
+pub(crate) const WALL_WEIGHT: f64 = 0.5;
 
 // ---------------------------------------------------------------------------
 // Spec types and shorthands
@@ -278,8 +280,8 @@ pub(crate) fn tooth_spec(fdi: Fdi) -> ToothSpec {
             field: posterior(
                 0.50,
                 vec![
-                    cusp("buccal", 0.08, 0.42, 1.00, 2.2, 1.55, 0.55),
-                    cusp("lingual", -0.04, -0.44, 0.80, 2.0, 1.45, 0.50),
+                    cusp("buccal", 0.08, 0.42, 1.00, 2.2, 1.55, 0.68),
+                    cusp("lingual", -0.04, -0.44, 0.87, 2.0, 1.45, 0.55),
                 ],
                 vec![
                     ridge([0.44, 0.16, 0.86], [0.36, -0.14, 0.72], 0.22, 0.50),
@@ -287,8 +289,8 @@ pub(crate) fn tooth_spec(fdi: Fdi) -> ToothSpec {
                 ],
                 vec![groove(0.60, 0.0, -0.55, 0.0, 0.45, 0.40)],
                 vec![
-                    blob([0.42, 0.01], -0.12, 0.6, 0.5),
-                    blob([-0.45, 0.01], -0.12, 0.6, 0.5),
+                    blob([0.32, 0.01], -0.12, 0.6, 0.5),
+                    blob([-0.32, 0.01], -0.12, 0.6, 0.5),
                 ],
             ),
         },
@@ -312,8 +314,8 @@ pub(crate) fn tooth_spec(fdi: Fdi) -> ToothSpec {
                 ],
                 vec![groove(0.55, 0.0, -0.50, 0.0, 0.42, 0.40)],
                 vec![
-                    blob([0.40, 0.0], -0.10, 0.55, 0.5),
-                    blob([-0.42, 0.0], -0.10, 0.55, 0.5),
+                    blob([0.32, 0.0], -0.10, 0.55, 0.5),
+                    blob([-0.32, 0.0], -0.10, 0.55, 0.5),
                 ],
             ),
         },
@@ -341,18 +343,18 @@ pub(crate) fn tooth_spec(fdi: Fdi) -> ToothSpec {
                     ridge([0.44, -0.48, 0.96], [-0.30, 0.42, 0.86], 0.40, 0.70),
                     // Mesial and distal marginal ridges along the table border, joining the
                     // buccal and lingual cusps; the cusp cones carry the triangular ridges.
-                    ridge([0.80, 0.34, 0.88], [0.80, -0.46, 0.92], 0.15, 0.75),
-                    ridge([-0.80, 0.38, 0.80], [-0.80, -0.42, 0.74], 0.12, 0.75),
+                    ridge([0.56, 0.34, 0.88], [0.56, -0.46, 0.92], 0.15, 0.75),
+                    ridge([-0.51, 0.38, 0.80], [-0.51, -0.42, 0.74], 0.12, 0.75),
                 ],
                 vec![
-                    groove(0.40, 0.02, 0.12, 0.04, 0.42, 0.42),
+                    groove(0.36, 0.02, 0.12, 0.04, 0.42, 0.42),
                     groove(0.12, 0.04, -0.05, 0.62, 0.40, 0.38),
-                    groove(-0.10, 0.05, -0.42, 0.06, 0.40, 0.42),
+                    groove(-0.10, 0.05, -0.30, 0.06, 0.40, 0.42),
                 ],
                 vec![
-                    blob([0.42, 0.02], -0.18, 0.6, 0.5),
+                    blob([0.36, 0.02], -0.18, 0.6, 0.5),
                     blob([0.02, 0.04], -0.20, 0.65, 0.55),
-                    blob([-0.44, 0.06], -0.15, 0.5, 0.5),
+                    blob([-0.30, 0.06], -0.15, 0.5, 0.5),
                 ],
             ),
         },
@@ -370,22 +372,22 @@ pub(crate) fn tooth_spec(fdi: Fdi) -> ToothSpec {
                     cusp("mesiobuccal", 0.40, 0.40, 0.94, 2.4, 1.7, 0.55),
                     cusp("distobuccal", -0.38, 0.42, 0.86, 2.2, 1.6, 0.55),
                     cusp("mesiolingual", 0.42, -0.48, 1.00, 2.7, 1.8, 0.50),
-                    cusp("distolingual", -0.44, -0.42, 0.74, 2.1, 1.6, 0.55),
+                    cusp("distolingual", -0.44, -0.42, 0.77, 2.1, 1.6, 0.55),
                 ],
                 vec![
                     ridge([0.42, -0.48, 0.95], [-0.38, 0.42, 0.80], 0.42, 0.70),
-                    ridge([0.80, 0.36, 0.86], [0.80, -0.46, 0.90], 0.15, 0.75),
-                    ridge([-0.80, 0.38, 0.76], [-0.80, -0.42, 0.68], 0.12, 0.75),
+                    ridge([0.54, 0.36, 0.86], [0.54, -0.46, 0.90], 0.15, 0.75),
+                    ridge([-0.50, 0.38, 0.76], [-0.50, -0.42, 0.68], 0.12, 0.75),
                 ],
                 vec![
-                    groove(0.38, 0.02, 0.10, 0.03, 0.42, 0.42),
+                    groove(0.34, 0.02, 0.10, 0.03, 0.42, 0.42),
                     groove(0.10, 0.03, 0.0, 0.62, 0.42, 0.40),
-                    groove(-0.12, 0.04, -0.40, 0.05, 0.40, 0.42),
+                    groove(-0.12, 0.04, -0.30, 0.05, 0.40, 0.42),
                 ],
                 vec![
-                    blob([0.40, 0.02], -0.16, 0.6, 0.5),
+                    blob([0.34, 0.02], -0.16, 0.6, 0.5),
                     blob([0.0, 0.03], -0.18, 0.65, 0.55),
-                    blob([-0.42, 0.05], -0.16, 0.5, 0.5),
+                    blob([-0.30, 0.05], -0.16, 0.5, 0.5),
                 ],
             ),
         },
@@ -402,14 +404,14 @@ pub(crate) fn tooth_spec(fdi: Fdi) -> ToothSpec {
                 0.55,
                 vec![
                     cusp("mesiobuccal", 0.38, 0.40, 0.93, 2.2, 1.6, 0.60),
-                    cusp("distobuccal", -0.35, 0.40, 0.83, 2.0, 1.5, 0.60),
+                    cusp("distobuccal", -0.35, 0.40, 0.86, 2.0, 1.5, 0.62),
                     cusp("mesiolingual", 0.40, -0.46, 1.00, 2.5, 1.7, 0.55),
-                    cusp("distolingual", -0.40, -0.42, 0.68, 1.9, 1.4, 0.48),
+                    cusp("distolingual", -0.40, -0.42, 0.78, 1.9, 1.4, 0.55),
                 ],
                 vec![
                     ridge([0.40, -0.46, 0.94], [-0.35, 0.40, 0.78], 0.35, 0.70),
-                    ridge([0.80, 0.36, 0.84], [0.80, -0.44, 0.88], 0.14, 0.75),
-                    ridge([-0.80, 0.36, 0.74], [-0.80, -0.40, 0.64], 0.10, 0.75),
+                    ridge([0.52, 0.36, 0.84], [0.52, -0.44, 0.88], 0.14, 0.75),
+                    ridge([-0.48, 0.36, 0.74], [-0.48, -0.40, 0.64], 0.10, 0.75),
                 ],
                 vec![
                     groove(0.35, 0.0, -0.35, 0.0, 0.40, 0.45),
@@ -521,8 +523,8 @@ pub(crate) fn tooth_spec(fdi: Fdi) -> ToothSpec {
             field: posterior(
                 0.50,
                 vec![
-                    cusp("buccal", 0.06, 0.42, 1.00, 1.8, 1.30, 0.70),
-                    cusp("lingual", 0.18, -0.40, 0.66, 1.5, 1.10, 0.55),
+                    cusp("buccal", 0.06, 0.42, 1.00, 1.6, 1.30, 0.75),
+                    cusp("lingual", 0.18, -0.40, 0.72, 1.5, 1.10, 0.60),
                 ],
                 vec![
                     ridge([0.46, 0.18, 0.84], [0.28, -0.14, 0.66], 0.20, 0.50),
@@ -530,8 +532,8 @@ pub(crate) fn tooth_spec(fdi: Fdi) -> ToothSpec {
                 ],
                 vec![groove(0.50, 0.02, -0.40, 0.0, 0.45, 0.40)],
                 vec![
-                    blob([0.40, 0.0], -0.12, 0.55, 0.5),
-                    blob([-0.44, 0.01], -0.12, 0.55, 0.5),
+                    blob([0.32, 0.0], -0.12, 0.55, 0.5),
+                    blob([-0.32, 0.01], -0.12, 0.55, 0.5),
                 ],
             ),
         },
@@ -549,8 +551,8 @@ pub(crate) fn tooth_spec(fdi: Fdi) -> ToothSpec {
                 0.52,
                 vec![
                     cusp("buccal", 0.04, 0.42, 1.00, 2.2, 1.5, 0.55),
-                    cusp("mesiolingual", 0.32, -0.40, 0.84, 1.9, 1.35, 0.50),
-                    cusp("distolingual", -0.33, -0.36, 0.78, 1.8, 1.3, 0.50),
+                    cusp("mesiolingual", 0.32, -0.40, 0.86, 1.9, 1.35, 0.58),
+                    cusp("distolingual", -0.34, -0.38, 0.85, 1.8, 1.3, 0.62),
                 ],
                 vec![
                     ridge([0.44, 0.16, 0.86], [0.28, -0.16, 0.74], 0.22, 0.50),
@@ -587,7 +589,7 @@ pub(crate) fn tooth_spec(fdi: Fdi) -> ToothSpec {
                 ],
                 vec![
                     ridge([0.56, 0.44, 0.82], [0.49, -0.55, 0.89], 0.28, 0.55),
-                    ridge([-0.65, 0.29, 0.74], [-0.36, -0.55, 0.87], 0.26, 0.50),
+                    ridge([-0.65, 0.29, 0.68], [-0.36, -0.55, 0.87], 0.26, 0.50),
                 ],
                 vec![
                     groove(0.50, 0.03, 0.0, 0.0, 0.45, 0.42),
@@ -596,9 +598,9 @@ pub(crate) fn tooth_spec(fdi: Fdi) -> ToothSpec {
                     groove(0.0, -0.05, 0.05, -0.68, 0.38, 0.38),
                 ],
                 vec![
-                    blob([0.42, 0.02], -0.20, 0.6, 0.5),
+                    blob([0.36, 0.02], -0.20, 0.6, 0.5),
                     blob([0.0, 0.0], -0.22, 0.6, 0.55),
-                    blob([-0.42, 0.05], -0.18, 0.5, 0.5),
+                    blob([-0.32, 0.05], -0.18, 0.5, 0.5),
                 ],
             ),
         },
@@ -659,6 +661,50 @@ pub(crate) fn tooth_spec(fdi: Fdi) -> ToothSpec {
     }
 }
 
+/// The spec of `fdi` with the anatomic variants `p` selects: the two-cusp lower second
+/// premolar (one lingual cusp, an H / U central groove with mesial and distal pits).
+pub(crate) fn tooth_spec_for(fdi: Fdi, p: &CrownParams) -> ToothSpec {
+    let mut spec = tooth_spec(fdi);
+    let lower = fdi.arch() == dentcraft_case::Arch::Lower;
+    if lower && fdi.position() == 5 && !p.lower_second_premolar_three_cusps {
+        spec.depressions.clear();
+        spec.pole = [0.02, -0.02];
+        spec.field = posterior(
+            0.52,
+            vec![
+                cusp("buccal", 0.04, 0.42, 1.00, 2.2, 1.5, 0.55),
+                cusp("lingual", 0.02, -0.42, 0.86, 2.0, 1.45, 0.50),
+            ],
+            vec![
+                ridge([0.44, 0.16, 0.86], [0.38, -0.14, 0.78], 0.22, 0.50),
+                ridge([-0.44, 0.14, 0.80], [-0.42, -0.14, 0.74], 0.18, 0.50),
+            ],
+            // The U form: the central groove bows lingually between the two pits.
+            vec![
+                groove(0.50, 0.02, 0.0, -0.06, 0.42, 0.40),
+                groove(0.0, -0.06, -0.48, 0.02, 0.42, 0.40),
+            ],
+            vec![
+                blob([0.32, 0.02], -0.12, 0.55, 0.5),
+                blob([-0.32, 0.02], -0.12, 0.55, 0.5),
+            ],
+        );
+    }
+    spec
+}
+
+/// The cusp of Carabelli on the lingual surface of the mesiolingual cusp of an upper first
+/// molar, about a third of the way from the height of contour to the occlusal rim.
+fn carabelli() -> TubercleSpec {
+    TubercleSpec {
+        theta: TAU - 1.0,
+        lambda: 0.30,
+        sigma_theta: 0.16,
+        sigma_lambda: 0.14,
+        height: 0.9,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Assembly
 // ---------------------------------------------------------------------------
@@ -685,7 +731,13 @@ fn scaled_dims(fdi: Fdi, p: &CrownParams) -> ScaledDims {
 /// Build the raw right-frame surface of `fdi` at the given wear and cusp factor.
 fn build_once(fdi: Fdi, p: &CrownParams, wear: f64, cusp_factor: f64) -> BuiltSurface {
     let dim = dimensions(fdi);
-    let spec = tooth_spec(fdi);
+    let spec = tooth_spec_for(fdi, p);
+    let upper_first_molar = fdi.arch() == dentcraft_case::Arch::Upper && fdi.position() == 6;
+    let tubercles = if p.carabelli && upper_first_molar {
+        vec![carabelli()]
+    } else {
+        Vec::new()
+    };
     let dims = scaled_dims(fdi, p);
     let tuning = SurfaceTuning {
         outline: spec.outline,
@@ -701,6 +753,7 @@ fn build_once(fdi: Fdi, p: &CrownParams, wear: f64, cusp_factor: f64) -> BuiltSu
         pole: spec.pole,
         shoulder: spec.shoulder,
         depressions: spec.depressions.clone(),
+        tubercles,
     };
     let request = SurfaceRequest {
         columns: COLUMNS,
@@ -715,6 +768,9 @@ fn build_once(fdi: Fdi, p: &CrownParams, wear: f64, cusp_factor: f64) -> BuiltSu
         field: &spec.field,
         wear,
         cusp_factor,
+        groove: p.groove_depth,
+        sharp: p.sharpness,
+        mamelons: p.mamelons,
     };
     build_surface(&request)
 }
@@ -723,12 +779,19 @@ fn build_once(fdi: Fdi, p: &CrownParams, wear: f64, cusp_factor: f64) -> BuiltSu
 pub(crate) fn build_crown(fdi: Fdi, params: &CrownParams) -> CrownTemplate {
     let p = params.sanitised();
     let dims = scaled_dims(fdi, &p);
-    let spec = tooth_spec(fdi);
+    let spec = tooth_spec_for(fdi, &p);
 
-    // Calibration: the reference build (wear 0, cusp factor 1) must measure exactly the
-    // textbook crown length, so its sampling shortfall fixes a vertical scale that is applied
-    // to every build of this tooth, worn or not.
-    let reference = build_once(fdi, &p, 0.0, 1.0);
+    // Calibration: the reference build (wear 0, cusp factor 1, the default relief and no
+    // tubercle) must measure exactly the textbook crown length, so its sampling shortfall fixes
+    // a vertical scale that is applied to every build of this tooth, worn or not.
+    let reference_params = CrownParams {
+        groove_depth: 1.0,
+        sharpness: 1.0,
+        carabelli: false,
+        mamelons: false,
+        ..p
+    };
+    let reference = build_once(fdi, &reference_params, 0.0, 1.0);
     let z_ref = reference
         .positions
         .iter()
@@ -740,7 +803,7 @@ pub(crate) fn build_crown(fdi: Fdi, params: &CrownParams) -> CrownTemplate {
         1.0
     };
 
-    let built = if p.wear == 0.0 && p.cusp_height == 1.0 {
+    let built = if p == reference_params && p.wear == 0.0 && p.cusp_height == 1.0 {
         reference
     } else {
         build_once(fdi, &p, p.wear, p.cusp_height)
@@ -752,6 +815,7 @@ pub(crate) fn build_crown(fdi: Fdi, params: &CrownParams) -> CrownTemplate {
     );
     debug_assert!(built.shoulder_start < built.table_start && built.table_start < built.rows);
     debug_assert_eq!(built.pole as usize, built.positions.len() - 1);
+    let tubercle_tips = built.tubercle_tips.clone();
     let mut positions = built.positions;
     for q in &mut positions {
         q.z *= scale;
@@ -760,14 +824,26 @@ pub(crate) fn build_crown(fdi: Fdi, params: &CrownParams) -> CrownTemplate {
     let mut cervical = built.cervical.clone();
 
     let field_ctx = FieldCtx {
-        half_md: dims.md / 2.0,
-        half_bl: dims.bl / 2.0,
-        height: dims.height,
-        pole: (spec.pole[0] * dims.md / 2.0, spec.pole[1] * dims.bl / 2.0),
         wear: p.wear,
         cusp_factor: p.cusp_height,
+        ..FieldCtx::reference(
+            dims.md / 2.0,
+            dims.bl / 2.0,
+            dims.height,
+            (spec.pole[0] * dims.md / 2.0, spec.pole[1] * dims.bl / 2.0),
+        )
     };
-    let landmarks = find_landmarks(&positions, &spec.field, &field_ctx, fdi.is_anterior());
+    relax_creases(&mut positions, &triangles, &cervical);
+    let mut landmarks = find_landmarks(&positions, &spec.field, &field_ctx, fdi.is_anterior());
+    for &v in &tubercle_tips {
+        landmarks.cusps.push(CuspLandmark {
+            name: "carabelli".into(),
+            vertex: v,
+        });
+    }
+    if !landmarks.cusps.is_empty() {
+        settle_cusp_summits(&mut positions, &triangles, &mut landmarks, &dims);
+    }
 
     // Quadrants 2 and 4: in the mouth +X = facial x occlusal points distally, so the
     // generated tooth (+X mesial) is mirrored to keep the real tooth's handedness.
@@ -797,16 +873,14 @@ pub(crate) fn cej_lingual(fdi: Fdi) -> f64 {
 /// `positions` the way the parametric crown finds its own (designed cusp tips of the textbook
 /// tooth, extremes along the frame axes).
 pub(crate) fn landmarks_for(fdi: Fdi, positions: &[DVec3], p: &CrownParams) -> CrownLandmarks {
-    let spec = tooth_spec(fdi);
+    let spec = tooth_spec_for(fdi, p);
     let dims = scaled_dims(fdi, p);
-    let ctx = FieldCtx {
-        half_md: dims.md / 2.0,
-        half_bl: dims.bl / 2.0,
-        height: dims.height,
-        pole: (spec.pole[0] * dims.md / 2.0, spec.pole[1] * dims.bl / 2.0),
-        wear: 0.0,
-        cusp_factor: 1.0,
-    };
+    let ctx = FieldCtx::reference(
+        dims.md / 2.0,
+        dims.bl / 2.0,
+        dims.height,
+        (spec.pole[0] * dims.md / 2.0, spec.pole[1] * dims.bl / 2.0),
+    );
     find_landmarks(positions, &spec.field, &ctx, fdi.is_anterior())
 }
 
@@ -846,6 +920,219 @@ pub(crate) fn landmarks_from_surface(
         }
     }
     landmarks
+}
+
+/// Vertex neighbourhoods of a triangle list.
+fn vertex_neighbours(n: usize, triangles: &[[u32; 3]]) -> Vec<Vec<u32>> {
+    let mut neighbours = vec![Vec::new(); n];
+    for t in triangles {
+        for e in 0..3 {
+            let (a, b) = (t[e], t[(e + 1) % 3]);
+            neighbours[a as usize].push(b);
+            neighbours[b as usize].push(a);
+        }
+    }
+    for list in &mut neighbours {
+        list.sort_unstable();
+        list.dedup();
+    }
+    neighbours
+}
+
+/// Summits of the vertex graph at or above `floor`, as (vertex, topographic prominence), the
+/// highest first: a descending union-find sweep, a summit dying where its region first joins
+/// a higher one. The highest summit's prominence is infinite.
+pub(crate) fn summits(positions: &[DVec3], neighbours: &[Vec<u32>], floor: f64) -> Vec<(u32, f64)> {
+    let n = positions.len();
+    let z = |v: usize| positions[v].z;
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| z(b).total_cmp(&z(a)).then(a.cmp(&b)));
+    let mut parent: Vec<usize> = (0..n).collect();
+    let peak: Vec<usize> = (0..n).collect();
+    let mut done = vec![false; n];
+    let mut prominence = vec![f64::INFINITY; n];
+    let mut born = vec![false; n];
+    fn find(parent: &mut [usize], mut v: usize) -> usize {
+        while parent[v] != v {
+            parent[v] = parent[parent[v]];
+            v = parent[v];
+        }
+        v
+    }
+    for &v in &order {
+        done[v] = true;
+        born[v] = neighbours[v].iter().all(|&w| !done[w as usize]);
+        for &w in &neighbours[v] {
+            let w = w as usize;
+            if !done[w] {
+                continue;
+            }
+            let (rv, rw) = (find(&mut parent, v), find(&mut parent, w));
+            if rv == rw {
+                continue;
+            }
+            let (hi, lo) = if (z(peak[rv]), std::cmp::Reverse(peak[rv]))
+                >= (z(peak[rw]), std::cmp::Reverse(peak[rw]))
+            {
+                (rv, rw)
+            } else {
+                (rw, rv)
+            };
+            let p = peak[lo];
+            prominence[p] = prominence[p].min(z(p) - z(v));
+            parent[lo] = hi;
+        }
+    }
+    let mut out: Vec<(u32, f64)> = (0..n)
+        .filter(|&v| born[v] && z(v) >= floor)
+        .map(|v| (v as u32, prominence[v]))
+        .collect();
+    out.sort_by(|a, b| z(b.0 as usize).total_cmp(&z(a.0 as usize)));
+    out
+}
+
+/// Rounds creases sharper than the mesh can carry: where two triangles sharing an edge turn
+/// their normals more than ~100 degrees apart (a fissure or pit narrower than the sampling),
+/// the vertices around the edge move part of the way to their neighbours' mean height, a few
+/// passes at most. Only `Z` changes and the cervical loop stays put, so the table remains a
+/// graph over XY and every wall column keeps its ray.
+fn relax_creases(positions: &mut [DVec3], triangles: &[[u32; 3]], cervical: &[u32]) {
+    let neighbours = vertex_neighbours(positions.len(), triangles);
+    let mut fixed = vec![false; positions.len()];
+    for &v in cervical {
+        fixed[v as usize] = true;
+    }
+    let mut edge_tris: std::collections::HashMap<(u32, u32), Vec<usize>> = Default::default();
+    for (k, t) in triangles.iter().enumerate() {
+        for e in 0..3 {
+            let (a, b) = (t[e], t[(e + 1) % 3]);
+            edge_tris.entry((a.min(b), a.max(b))).or_default().push(k);
+        }
+    }
+    for _ in 0..40 {
+        let normal = |k: usize| {
+            let [a, b, c] = triangles[k].map(|v| positions[v as usize]);
+            (b - a).cross(c - a).normalize_or_zero()
+        };
+        let mut sharp: Vec<u32> = Vec::new();
+        for (&(a, b), tris) in &edge_tris {
+            if tris.len() == 2 && normal(tris[0]).dot(normal(tris[1])) < -0.15 {
+                sharp.extend([a, b]);
+                for k in tris {
+                    sharp.extend(triangles[*k]);
+                    for &v in &triangles[*k] {
+                        sharp.extend(&neighbours[v as usize]);
+                    }
+                }
+            }
+        }
+        if sharp.is_empty() {
+            return;
+        }
+        sharp.sort_unstable();
+        sharp.dedup();
+        let target: Vec<f64> = sharp
+            .iter()
+            .map(|&v| {
+                let list = &neighbours[v as usize];
+                list.iter().map(|&w| positions[w as usize].z).sum::<f64>() / list.len() as f64
+            })
+            .collect();
+        for (&v, t) in sharp.iter().zip(target) {
+            if !fixed[v as usize] {
+                let q = &mut positions[v as usize];
+                q.z += 0.6 * (t - q.z);
+            }
+        }
+    }
+}
+
+/// Makes the designed cusps the only summits of the occlusal surface: each cusp landmark
+/// moves to the most prominent summit near its designed tip, and every other summit above the
+/// height of contour (bumps where ridges cross the rim, mostly a few hundredths of a
+/// millimetre) is flooded down to the saddle that joins it to higher ground — a grayscale
+/// reconstruction from the cusp tips and everything below half the crown height. Vertices only
+/// move down along `Z`: the table stays a graph over XY and the walls keep their rays.
+fn settle_cusp_summits(
+    positions: &mut [DVec3],
+    triangles: &[[u32; 3]],
+    landmarks: &mut CrownLandmarks,
+    dims: &ScaledDims,
+) {
+    let neighbours = vertex_neighbours(positions.len(), triangles);
+    let top = positions.iter().map(|q| q.z).fold(f64::MIN, f64::max);
+    let floor = 0.5 * top;
+    let found = summits(positions, &neighbours, floor);
+    let reach = 0.45 * dims.md.min(dims.bl);
+    let tips: Vec<DVec3> = landmarks
+        .cusps
+        .iter()
+        .map(|c| positions[c.vertex as usize])
+        .collect();
+    let plan = |v: u32, tip: DVec3| {
+        let q = positions[v as usize];
+        (q.x - tip.x).hypot(q.y - tip.y)
+    };
+    let mut used = vec![false; found.len()];
+    for (i, cusp) in landmarks.cusps.iter_mut().enumerate() {
+        // Among the unused summits within reach that lie in this cusp's own territory (nearer
+        // its designed tip than any other cusp's), the most prominent, nearer ones preferred
+        // when the prominences are alike.
+        let score = |k: usize| found[k].1.min(0.5) - 0.05 * plan(found[k].0, tips[i]);
+        let best = (0..found.len())
+            .filter(|&k| {
+                let d = plan(found[k].0, tips[i]);
+                !used[k]
+                    && found[k].1 > 0.02
+                    && d < reach
+                    && tips.iter().all(|&t| d <= plan(found[k].0, t) + 1e-9)
+            })
+            .max_by(|&a, &b| score(a).total_cmp(&score(b)));
+        if let Some(k) = best {
+            used[k] = true;
+            cusp.vertex = found[k].0;
+        }
+    }
+
+    #[derive(PartialEq)]
+    struct Level(f64, u32);
+    impl Eq for Level {}
+    impl PartialOrd for Level {
+        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    impl Ord for Level {
+        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+            self.0.total_cmp(&other.0).then(other.1.cmp(&self.1))
+        }
+    }
+    let n = positions.len();
+    let mut level = vec![f64::NEG_INFINITY; n];
+    let mut heap = std::collections::BinaryHeap::new();
+    let seeds = landmarks.cusps.iter().map(|c| c.vertex as usize);
+    for v in (0..n).filter(|&v| positions[v].z < floor).chain(seeds) {
+        level[v] = positions[v].z;
+        heap.push(Level(level[v], v as u32));
+    }
+    while let Some(Level(l, v)) = heap.pop() {
+        if l < level[v as usize] {
+            continue;
+        }
+        for &w in &neighbours[v as usize] {
+            let w = w as usize;
+            let candidate = l.min(positions[w].z);
+            if candidate > level[w] {
+                level[w] = candidate;
+                heap.push(Level(candidate, w as u32));
+            }
+        }
+    }
+    for (q, l) in positions.iter_mut().zip(level) {
+        if l.is_finite() && l < q.z {
+            q.z = l;
+        }
+    }
 }
 
 /// Vertices at or above `floor` with no higher vertex within `radius` in plan.

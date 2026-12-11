@@ -403,6 +403,9 @@ fn non_finite_and_out_of_range_params_are_sanitised() {
             height: f64::NEG_INFINITY,
             wear: f64::NAN,
             cusp_height: f64::NAN,
+            groove_depth: f64::NAN,
+            sharpness: f64::INFINITY,
+            ..CrownParams::default()
         },
     );
     assert_eq!(nan.mesh, default.mesh);
@@ -527,5 +530,389 @@ fn no_triangle_faces_into_the_crown() {
             folds, 0,
             "{code}: {folds} fold-over edges, first near {first:?}"
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Occlusal anatomy (W28): cusp counts, soundness under every relief parameter
+// ---------------------------------------------------------------------------
+
+/// Summits of `mesh` above `floor` whose topographic prominence (the least descent needed to
+/// reach higher ground along the mesh) is at least `min_prominence`, as (vertex, prominence),
+/// highest first. Computed by a descending union-find sweep over the vertex graph.
+fn summits(mesh: &TriMesh, floor: f64, min_prominence: f64) -> Vec<(u32, f64)> {
+    let n = mesh.positions.len();
+    let mut neighbours = vec![Vec::new(); n];
+    for t in &mesh.triangles {
+        for e in 0..3 {
+            let (a, b) = (t[e] as usize, t[(e + 1) % 3] as usize);
+            neighbours[a].push(b);
+            neighbours[b].push(a);
+        }
+    }
+    let z = |v: usize| mesh.positions[v].z;
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| z(b).total_cmp(&z(a)).then(a.cmp(&b)));
+    let mut parent: Vec<usize> = (0..n).collect();
+    let mut peak = vec![usize::MAX; n];
+    let mut done = vec![false; n];
+    let mut prominence = vec![f64::INFINITY; n];
+    let mut born = vec![false; n];
+    fn find(parent: &mut [usize], mut v: usize) -> usize {
+        while parent[v] != v {
+            parent[v] = parent[parent[v]];
+            v = parent[v];
+        }
+        v
+    }
+    for &v in &order {
+        done[v] = true;
+        peak[v] = v;
+        born[v] = neighbours[v].iter().all(|&w| !done[w]);
+        for &w in &neighbours[v] {
+            if !done[w] {
+                continue;
+            }
+            let (rv, rw) = (find(&mut parent, v), find(&mut parent, w));
+            if rv == rw {
+                continue;
+            }
+            // The lower summit dies here.
+            let (hi, lo) = if z(peak[rv]) >= z(peak[rw]) {
+                (rv, rw)
+            } else {
+                (rw, rv)
+            };
+            prominence[peak[lo]] = prominence[peak[lo]].min(z(peak[lo]) - z(v));
+            parent[lo] = hi;
+        }
+    }
+    let mut out: Vec<(u32, f64)> = (0..n)
+        .filter(|&v| born[v] && z(v) > floor && prominence[v] >= min_prominence)
+        .map(|v| (v as u32, prominence[v]))
+        .collect();
+    out.sort_by(|a, b| z(b.0 as usize).total_cmp(&z(a.0 as usize)));
+    out
+}
+
+/// Relief settings the tests sweep: the textbook default, worn, sharp and deep, soft and
+/// grooveless, low cusps.
+fn relief_variants() -> Vec<(&'static str, CrownParams)> {
+    let p = CrownParams::default;
+    vec![
+        ("default", p()),
+        ("worn", CrownParams { wear: 0.6, ..p() }),
+        (
+            "sharp",
+            CrownParams {
+                groove_depth: 1.8,
+                sharpness: 1.6,
+                ..p()
+            },
+        ),
+        (
+            "soft",
+            CrownParams {
+                groove_depth: 0.0,
+                sharpness: 0.6,
+                ..p()
+            },
+        ),
+        (
+            "low",
+            CrownParams {
+                cusp_height: 0.6,
+                ..p()
+            },
+        ),
+    ]
+}
+
+/// Wheeler's cusp count of each posterior tooth and canine (right-side code), with the
+/// anatomic variants switched by `p`.
+fn expected_cusps(code: u8, p: &CrownParams) -> Option<usize> {
+    let (upper, position) = (code < 30, code % 10);
+    Some(match (upper, position) {
+        (_, 1 | 2) => return None,
+        (_, 3) => 1,
+        (_, 4) | (true, 5) => 2,
+        (false, 5) => {
+            if p.lower_second_premolar_three_cusps {
+                3
+            } else {
+                2
+            }
+        }
+        (true, 6) => 4 + usize::from(p.carabelli),
+        (false, 6) => 5,
+        _ => 4,
+    })
+}
+
+#[test]
+fn occlusal_summits_are_the_cusps() {
+    let mut cases: Vec<(u8, &str, CrownParams)> = Vec::new();
+    for (code, _, _, _) in TABLE {
+        for (name, p) in relief_variants() {
+            cases.push((code, name, p));
+        }
+    }
+    let p = CrownParams::default;
+    cases.push((
+        16,
+        "carabelli",
+        CrownParams {
+            carabelli: true,
+            ..p()
+        },
+    ));
+    cases.push((
+        26,
+        "carabelli, worn",
+        CrownParams {
+            carabelli: true,
+            wear: 0.4,
+            ..p()
+        },
+    ));
+    cases.push((
+        45,
+        "two-cusp",
+        CrownParams {
+            lower_second_premolar_three_cusps: false,
+            ..p()
+        },
+    ));
+    cases.push((
+        35,
+        "two-cusp",
+        CrownParams {
+            lower_second_premolar_three_cusps: false,
+            ..p()
+        },
+    ));
+    for (code, name, p) in cases {
+        let right = if matches!(code / 10, 2 | 3) {
+            code - 10
+        } else {
+            code
+        };
+        let right = if code / 10 == 3 { right + 20 } else { right };
+        let Some(expected) = expected_cusps(right, &p) else {
+            continue;
+        };
+        let t = crown(Fdi::new(code).unwrap(), &p);
+        let top = t.mesh.bounds().unwrap().max.z;
+        // A summit is a local maximum standing at least 0.05 mm above the saddle that joins it
+        // to higher ground, in the occlusal half of the crown.
+        let found = summits(&t.mesh, 0.5 * top, 0.05);
+        assert_eq!(
+            found.len(),
+            expected,
+            "{code} ({name}): {} summits {:?} for {expected} cusps",
+            found.len(),
+            found
+                .iter()
+                .map(|(v, pr)| (t.mesh.positions[*v as usize], *pr))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(t.landmarks.cusps.len(), expected, "{code} ({name})");
+        let tops: HashSet<u32> = found.iter().map(|(v, _)| *v).collect();
+        for c in &t.landmarks.cusps {
+            assert!(
+                tops.contains(&c.vertex),
+                "{code} ({name}): cusp {} is not a summit",
+                c.name
+            );
+        }
+        // Unworn default cusps stand out clearly, not as ripples.
+        if name == "default" {
+            for (_, prominence) in &found {
+                assert!(
+                    *prominence > 0.1,
+                    "{code}: a cusp only {prominence:.2} mm above its saddle"
+                );
+            }
+        }
+    }
+}
+
+/// Every pair of triangles that share no vertex is disjoint: no edge of one pierces the other.
+fn self_intersections(mesh: &TriMesh) -> usize {
+    const CELL: f64 = 0.6;
+    let key = |p: DVec3| {
+        (
+            (p.x / CELL).floor() as i64,
+            (p.y / CELL).floor() as i64,
+            (p.z / CELL).floor() as i64,
+        )
+    };
+    let mut grid: std::collections::HashMap<(i64, i64, i64), Vec<usize>> = Default::default();
+    for (k, t) in mesh.triangles.iter().enumerate() {
+        let [a, b, c] = t.map(|v| mesh.positions[v as usize]);
+        let (lo, hi) = (key(a.min(b).min(c)), key(a.max(b).max(c)));
+        for x in lo.0..=hi.0 {
+            for y in lo.1..=hi.1 {
+                for z in lo.2..=hi.2 {
+                    grid.entry((x, y, z)).or_default().push(k);
+                }
+            }
+        }
+    }
+    // Segment p-q against triangle (a, b, c), strictly inside both.
+    let pierces = |p: DVec3, q: DVec3, a: DVec3, b: DVec3, c: DVec3| {
+        let (e1, e2, d) = (b - a, c - a, q - p);
+        let h = d.cross(e2);
+        let det = e1.dot(h);
+        if det.abs() < 1e-14 {
+            return false;
+        }
+        let s = p - a;
+        let u = s.dot(h) / det;
+        let qv = s.cross(e1);
+        let v = d.dot(qv) / det;
+        let t = e2.dot(qv) / det;
+        let eps = 1e-9;
+        u > eps && v > eps && u + v < 1.0 - eps && t > eps && t < 1.0 - eps
+    };
+    let mut seen = HashSet::new();
+    let mut count = 0;
+    for list in grid.values() {
+        for (i, &ka) in list.iter().enumerate() {
+            for &kb in &list[i + 1..] {
+                let (ta, tb) = (mesh.triangles[ka], mesh.triangles[kb]);
+                if ta.iter().any(|v| tb.contains(v)) || !seen.insert((ka.min(kb), ka.max(kb))) {
+                    continue;
+                }
+                let pa = ta.map(|v| mesh.positions[v as usize]);
+                let pb = tb.map(|v| mesh.positions[v as usize]);
+                let hit = (0..3).any(|e| pierces(pa[e], pa[(e + 1) % 3], pb[0], pb[1], pb[2]))
+                    || (0..3).any(|e| pierces(pb[e], pb[(e + 1) % 3], pa[0], pa[1], pa[2]));
+                if hit {
+                    count += 1;
+                }
+            }
+        }
+    }
+    count
+}
+
+/// Edges whose two triangles turn their normals further apart than `acos(min_dot)`: a crease
+/// the sampling cannot carry (a fissure narrower than the mesh), not anatomy.
+fn fold_overs(mesh: &TriMesh, min_dot: f64) -> usize {
+    let normal = |k: usize| mesh.triangle_cross(k).normalize_or_zero();
+    let mut edges = std::collections::HashMap::new();
+    let mut folds = 0;
+    for (k, tri) in mesh.triangles.iter().enumerate() {
+        for e in 0..3 {
+            let (a, b) = (tri[e], tri[(e + 1) % 3]);
+            if let Some(&other) = edges.get(&(a.min(b), a.max(b))) {
+                if normal(other).dot(normal(k)) < min_dot {
+                    folds += 1;
+                }
+            } else {
+                edges.insert((a.min(b), a.max(b)), k);
+            }
+        }
+    }
+    folds
+}
+
+#[test]
+fn every_relief_setting_keeps_a_sound_open_crown() {
+    let p = CrownParams::default;
+    let mut cases: Vec<(u8, &str, CrownParams)> = Vec::new();
+    for code in [11u8, 13, 14, 16, 36, 45] {
+        for (name, p) in relief_variants() {
+            cases.push((code, name, p));
+        }
+    }
+    cases.push((
+        16,
+        "carabelli",
+        CrownParams {
+            carabelli: true,
+            ..p()
+        },
+    ));
+    cases.push((
+        21,
+        "mamelons",
+        CrownParams {
+            mamelons: true,
+            ..p()
+        },
+    ));
+    cases.push((
+        45,
+        "two-cusp",
+        CrownParams {
+            lower_second_premolar_three_cusps: false,
+            ..p()
+        },
+    ));
+    cases.push((
+        46,
+        "extremes",
+        CrownParams {
+            groove_depth: 2.5,
+            sharpness: 2.0,
+            wear: 1.0,
+            cusp_height: 2.0,
+            ..p()
+        },
+    ));
+    for (code, name, p) in cases {
+        let t = crown(Fdi::new(code).unwrap(), &p);
+        let mesh = &t.mesh;
+        let tag = format!("{code} ({name})");
+        assert!(
+            (8_000..=20_000).contains(&mesh.triangle_count()),
+            "{tag}: {} triangles",
+            mesh.triangle_count()
+        );
+        assert_eq!(mesh.boundary_loops().len(), 1, "{tag}");
+        assert!(same_loop(&mesh.boundary_loops()[0], &t.cervical), "{tag}");
+        assert!(mesh.is_consistently_oriented(), "{tag}");
+        for i in 0..mesh.triangle_count() {
+            assert!(
+                mesh.triangle_cross(i).length() > 1e-9,
+                "{tag}: degenerate triangle {i}"
+            );
+        }
+        // Closed with a fan over the cervical loop, the crown is a watertight, outward solid.
+        let closed = closed_with_cervical_fan(&t);
+        assert!(closed.boundary_loops().is_empty(), "{tag}: not watertight");
+        assert!(closed.signed_volume() > 0.0, "{tag}");
+        assert_eq!(self_intersections(mesh), 0, "{tag}: self-intersections");
+        // Sharp settings may crease more than the textbook crown (which keeps every crease
+        // under ~110 degrees, see `no_triangle_faces_into_the_crown`), never fold over.
+        assert_eq!(fold_overs(mesh, -0.6), 0, "{tag}: fold-over edges");
+    }
+}
+
+#[test]
+fn mesh_dimensions_match_wheeler_within_three_tenths_of_a_millimetre() {
+    for (code, length, md, bl) in TABLE {
+        for (name, p) in relief_variants() {
+            let t = crown(Fdi::new(code).unwrap(), &p);
+            let (width, depth, height, _, _) = extents(&t.mesh);
+            assert!(
+                (width - md).abs() <= 0.3,
+                "{code} ({name}): width {width} vs {md}"
+            );
+            assert!(
+                (depth - bl).abs() <= 0.3,
+                "{code} ({name}): depth {depth} vs {bl}"
+            );
+            // Height is the textbook crown length for every unworn relief; wear and low cusps
+            // lower the occlusal surface on purpose.
+            if name != "worn" && name != "low" {
+                assert!(
+                    (height - length).abs() <= 0.3,
+                    "{code} ({name}): height {height} vs {length}"
+                );
+            }
+        }
     }
 }

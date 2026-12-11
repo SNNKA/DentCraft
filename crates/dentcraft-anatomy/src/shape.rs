@@ -202,6 +202,33 @@ pub(crate) struct FieldCtx {
     pub pole: (f64, f64),
     pub wear: f64,
     pub cusp_factor: f64,
+    /// Groove and pit depth factor.
+    pub groove: f64,
+    /// Relief sharpness factor.
+    pub sharp: f64,
+    /// Incisal mamelons on incisors.
+    pub mamelons: bool,
+    /// Occlusal rim at the mesial, distal, facial and lingual midlines, as fractions of the half
+    /// widths (the marginal ridges stand on its mesial and distal parts).
+    pub rim: [f64; 4],
+}
+
+impl FieldCtx {
+    /// A context with the textbook relief (no wear, default grooves and sharpness).
+    pub fn reference(half_md: f64, half_bl: f64, height: f64, pole: (f64, f64)) -> Self {
+        Self {
+            half_md,
+            half_bl,
+            height,
+            pole,
+            wear: 0.0,
+            cusp_factor: 1.0,
+            groove: 1.0,
+            sharp: 1.0,
+            mamelons: false,
+            rim: [1.0; 4],
+        }
+    }
 }
 
 /// One occlusal cusp: a cone with a superelliptic, anisotropic base.
@@ -250,6 +277,19 @@ pub(crate) struct BlobSpec {
     pub height: f64,
     pub sx: f64,
     pub sy: f64,
+}
+
+/// A tubercle on the shoulder (the cusp of Carabelli): a raised bump of the sloping shoulder
+/// centred on angle `theta` at shoulder parameter `lambda` (0 = height of contour, 1 =
+/// occlusal rim), `height` mm at its centre. Only `z` changes, so each shoulder column stays a
+/// graph over its strictly shrinking radius and the extents stay exact.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TubercleSpec {
+    pub theta: f64,
+    pub lambda: f64,
+    pub sigma_theta: f64,
+    pub sigma_lambda: f64,
+    pub height: f64,
 }
 
 /// A shallow vertical depression of the wall (labial developmental depressions, buccal and
@@ -305,6 +345,22 @@ pub(crate) enum Field {
 }
 
 const LSE_K: f64 = 4.5;
+/// Groove width as a fraction of the spec `sigma` at sharpness 1 (the V's decay length).
+const GROOVE_WIDTH: f64 = 0.55;
+/// Groove depth multiplier over the spec depth at groove factor 1.
+const GROOVE_DEPTH: f64 = 0.6;
+/// Pit depth multiplier over the spec blob depth at groove factor 1.
+const PIT_DEPTH: f64 = 1.0;
+/// Decay length (mm) of a fissure's V across its seam, at sharpness 1.
+const FISSURE_WIDTH: f64 = 0.3;
+/// Steepest mean wall of a fissure (depth over decay length).
+const FISSURE_SLOPE: f64 = 1.1;
+/// Fissure depth (mm) along a seam between two lobes, at groove factor 1.
+const FISSURE_DEPTH: f64 = 0.55;
+/// Fraction of a cusp cone's drop that its triangular ridge holds up along its axis.
+const RIDGE_HOLD: f64 = 0.38;
+/// Depth (mm) of the supplementary grooves flanking each triangular ridge.
+const SUPPLEMENTARY: f64 = 0.22;
 const CONE_EXP: f64 = 1.6;
 /// Buccolingual spread of the whole posterior occlusal pattern about the pole: the specs place
 /// cusp tips at about 45 % of the half width, which leaves an occlusal table far narrower than
@@ -320,7 +376,10 @@ fn relief(fossa_z: f64, span: f64, z_frac: f64, ctx: &FieldCtx) -> f64 {
     fossa_z + ctx.cusp_factor * wear * (z_frac * span - fossa_z)
 }
 
-fn ridge_height(r: &RidgeSpec, x: f64, y: f64, ctx: &FieldCtx, fossa_z: f64) -> f64 {
+/// Height of a ridge crest at `(x, y)`. `sag`: the crest dips at mid-length instead of
+/// bulging (posterior marginal and oblique ridges run between two cusps lower at their middle,
+/// so they never form a summit of their own).
+fn ridge_height(r: &RidgeSpec, x: f64, y: f64, ctx: &FieldCtx, fossa_z: f64, sag: bool) -> f64 {
     let span = ctx.height;
     let a = (r.a[0] * ctx.half_md, r.a[1] * ctx.half_bl);
     let b = (r.b[0] * ctx.half_md, r.b[1] * ctx.half_bl);
@@ -336,7 +395,12 @@ fn ridge_height(r: &RidgeSpec, x: f64, y: f64, ctx: &FieldCtx, fossa_z: f64) -> 
     let za = relief(fossa_z, span, r.za, ctx);
     let zb = relief(fossa_z, span, r.zb, ctx);
     let bump = r.bump * ctx.cusp_factor * (1.0 - 0.45 * ctx.wear);
-    let crest = za + (zb - za) * t + bump * (0.35 + 0.65 * 4.0 * t * (1.0 - t));
+    let mid = 4.0 * t * (1.0 - t);
+    let crest = if sag {
+        za + (zb - za) * t + bump * (0.5 - 0.3 * mid)
+    } else {
+        za + (zb - za) * t + bump * (0.35 + 0.65 * mid)
+    };
     // Falls off quadratically past the crest width; far away it sinks below the cusps, so the
     // soft-max never sees it.
     crest - 1.2 * (dist - r.sigma).max(0.0).powi(2)
@@ -354,24 +418,108 @@ fn groove_depth(g: &GrooveSpec, x: f64, y: f64, ctx: &FieldCtx) -> f64 {
     let px = a.0 + t * ab.0;
     let py = a.1 + t * ab.1;
     let dist = ((x - px) * (x - px) + (y - py) * (y - py)).sqrt();
-    // Grooves fade with wear like every other sharp feature.
+    // A V-shaped trench with a rounded bottom (fissure), narrower with sharpness; grooves
+    // fade with wear like every other sharp feature.
+    let w = GROOVE_WIDTH * g.sigma / ctx.sharp;
+    let e = 0.35 * w;
+    let v = (-((dist * dist + e * e).sqrt() - e) / w).exp();
     g.depth
-        * (1.0 - 0.5 * ctx.wear)
-        * (-(dist / g.sigma).powi(2)).exp()
-        * (std::f64::consts::PI * t).sin()
+        * GROOVE_DEPTH
+        * ctx.groove
+        * (1.0 - 0.6 * ctx.wear)
+        * v
+        * (std::f64::consts::PI * t).sin().sqrt()
 }
 
 fn blob_height(b: &BlobSpec, x: f64, y: f64, ctx: &FieldCtx) -> f64 {
     let bx = b.at[0] * ctx.half_md;
     let by = b.at[1] * ctx.half_bl;
-    let scale = if b.height >= 0.0 {
-        ctx.cusp_factor * (1.0 - 0.45 * ctx.wear)
+    // Pits (depressions) deepen with the groove factor and narrow with sharpness.
+    let (scale, narrow) = if b.height >= 0.0 {
+        (ctx.cusp_factor * (1.0 - 0.45 * ctx.wear), 1.0)
     } else {
-        1.0 - 0.5 * ctx.wear
+        (
+            PIT_DEPTH * ctx.groove * (1.0 - 0.6 * ctx.wear),
+            ctx.sharp.sqrt(),
+        )
     };
-    let dx = (x - bx) / b.sx;
-    let dy = (y - by) / b.sy;
+    let dx = (x - bx) * narrow / b.sx;
+    let dy = (y - by) * narrow / b.sy;
     b.height * scale * (-(dx * dx + dy * dy)).exp()
+}
+
+/// The three incisal mamelons: lobes at the centre and a third of the way to each corner,
+/// separated by shallow notches, flattening with wear.
+fn mamelons(x: f64, ctx: &FieldCtx) -> f64 {
+    let amp = 0.38 * ctx.cusp_factor * (1.0 - ctx.wear).max(0.0);
+    let pitch = 0.62 * ctx.half_md;
+    let w = 0.30 * pitch;
+    let lobes: f64 = [-1.0, 0.0, 1.0]
+        .iter()
+        .map(|k| (-((x - k * pitch) / w).powi(2)).exp())
+        .sum();
+    // Zero-mean over the edge: lobes rise, notches sink, the corners stay put.
+    amp * (lobes - 0.55) * (-(x / (1.6 * ctx.half_md)).powi(4)).exp()
+}
+
+/// Height of one cusp cone (with its triangular ridge and supplementary grooves) at `(x, y)`,
+/// `y` already in the spread-corrected frame of [`Field::height`].
+fn cone_height(c: &CuspSpec, x: f64, y: f64, ctx: &FieldCtx, fossa_z: f64) -> f64 {
+    let tip = (c.fx * ctx.half_md, c.fy * ctx.half_bl);
+    let ztip = relief(fossa_z, ctx.height, c.z_frac, ctx);
+    // Long axis towards the centre of the table: the triangular ridge.
+    let mut du = ctx.pole.0 - tip.0;
+    let mut dv = ctx.pole.1 - tip.1;
+    let dl = (du * du + dv * dv).sqrt();
+    if dl < 1e-9 {
+        du = 0.0;
+        dv = 1.0;
+    } else {
+        du /= dl;
+        dv /= dl;
+    }
+    let (rx, ry) = (x - tip.0, y - tip.1);
+    let u = rx * du + ry * dv;
+    let v = -rx * dv + ry * du;
+    let d = ((u.abs() / c.a_long).powf(CONE_EXP) + (v.abs() / c.b_short).powf(CONE_EXP))
+        .powf(1.0 / CONE_EXP);
+    let tip_round = 0.45 * (1.0 + 2.0 * ctx.wear) / ctx.sharp;
+    let slope = CUSP_DROP * c.slope * (1.0 - 0.4 * ctx.wear);
+    let drop = slope * ((d * d + tip_round * tip_round).sqrt() - tip_round);
+    let (hold, supplementary) = cusp_relief(u, v, c, ctx);
+    // Supplementary grooves end on the cusp slope, short of the central pit, where the radial
+    // sampling around the pole could not carry them.
+    let t = ((x - ctx.pole.0).hypot((y - ctx.pole.1) * OCCLUSAL_SPREAD) / 1.4).clamp(0.0, 1.0);
+    let away = t * t * (3.0 - 2.0 * t);
+    ztip - drop * hold - supplementary * away * (1.0 - (-drop / 0.6).exp())
+}
+
+/// Relief of a cusp cone at `(u, v)` (along / across its triangular ridge, mm from the tip):
+/// the drop multiplier (the ridge axis holds up part of the drop) and the depth (mm, scaled
+/// by how far the cone has already dropped) of the supplementary grooves on either flank. Near
+/// the tip (`u` < 0.1 mm) and on the outer slope (`u` < 0) the cone is untouched, so the tip
+/// stays the only summit; along any line of constant `v` the multiplier stays positive and
+/// the groove depth only grows, so the cone keeps falling away from the tip.
+fn cusp_relief(u: f64, v: f64, c: &CuspSpec, ctx: &FieldCtx) -> (f64, f64) {
+    let ramp = ((u - 0.1) / 0.8).clamp(0.0, 1.0);
+    let ramp = ramp * ramp * (3.0 - 2.0 * ramp);
+    // The ridge fades before the central groove.
+    let fade = (-((u / (0.95 * c.a_long)).max(0.0)).powi(4)).exp();
+    let window = ramp * fade;
+    if ramp <= 0.0 {
+        return (1.0, 0.0);
+    }
+    let w = 0.30 * c.b_short / ctx.sharp.sqrt();
+    let ridge = (-(v / w).powi(2)).exp();
+    let off = (v.abs() - 1.6 * w) / (0.7 * w);
+    let flank = (-off * off).exp();
+    let worn = 1.0 - 0.5 * ctx.wear;
+    let hold = (RIDGE_HOLD * ctx.sharp.sqrt()).min(0.6) * worn;
+    // The flanking grooves run on to the end of the cone (fading them would let the cone rise
+    // again along its axis and raise a false summit).
+    // Never deeper than they are wide, or the mesh cannot carry them.
+    let depth = (SUPPLEMENTARY * ctx.groove * worn).min(0.7 * w);
+    (1.0 - hold * ridge * window, depth * flank * ramp)
 }
 
 impl Field {
@@ -381,42 +529,113 @@ impl Field {
             Field::Posterior(f) => {
                 let y = ctx.pole.1 + (y - ctx.pole.1) / OCCLUSAL_SPREAD;
                 let fossa_z = f.fossa_frac * ctx.height;
-                let mut hs: Vec<f64> = Vec::with_capacity(f.cusps.len() + f.ridges.len());
-                for c in &f.cusps {
-                    let tip = (c.fx * ctx.half_md, c.fy * ctx.half_bl);
-                    let ztip = relief(fossa_z, ctx.height, c.z_frac, ctx);
-                    // Long axis towards the centre of the table: the triangular ridge.
-                    let mut du = ctx.pole.0 - tip.0;
-                    let mut dv = ctx.pole.1 - tip.1;
-                    let dl = (du * du + dv * dv).sqrt();
-                    if dl < 1e-9 {
-                        du = 0.0;
-                        dv = 1.0;
-                    } else {
-                        du /= dl;
-                        dv /= dl;
-                    }
-                    let (rx, ry) = (x - tip.0, y - tip.1);
-                    let u = rx * du + ry * dv;
-                    let v = -rx * dv + ry * du;
-                    let d = ((u.abs() / c.a_long).powf(CONE_EXP)
-                        + (v.abs() / c.b_short).powf(CONE_EXP))
-                    .powf(1.0 / CONE_EXP);
-                    let tip_round = 0.45 * (1.0 + 2.0 * ctx.wear);
-                    let slope = CUSP_DROP * c.slope * (1.0 - 0.4 * ctx.wear);
-                    hs.push(ztip - slope * ((d * d + tip_round * tip_round).sqrt() - tip_round));
-                }
+                let mut hs: Vec<f64> = f
+                    .cusps
+                    .iter()
+                    .map(|c| cone_height(c, x, y, ctx, fossa_z))
+                    .collect();
+                // The three highest cusp cones here, highest first. Where two of them tie, two
+                // lobes meet, and that seam is a valley of the soft-max surface: developmental
+                // grooves are carved only along such seams, so a groove never leaves a lip on
+                // a cusp slope.
+                let mut top: Vec<usize> = (0..hs.len()).collect();
+                top.sort_by(|&a, &b| hs[b].total_cmp(&hs[a]));
+                top.truncate(3);
+                let mut ridge_top = f64::NEG_INFINITY;
                 for r in &f.ridges {
-                    hs.push(ridge_height(r, x, y, ctx, fossa_z));
+                    let h = ridge_height(r, x, y, ctx, fossa_z, true);
+                    ridge_top = ridge_top.max(h);
+                    hs.push(h);
                 }
                 // The fossa floor: steep cones must not dig below it where few cusps meet.
                 hs.push(fossa_z + 0.06 * ctx.height);
-                let mut z = softmax(&hs, LSE_K);
-                for g in &f.grooves {
-                    z -= groove_depth(g, x, y, ctx);
+                let mut z = softmax(&hs, LSE_K * (0.75 + 0.25 * ctx.sharp));
+                if top.len() >= 2 {
+                    let h1 = hs[top[0]];
+                    // Marginal and oblique ridges standing above both lobes stay whole.
+                    let over = (ridge_top - h1).max(0.0);
+                    let whole = (-(over / 0.3).powi(2)).exp();
+                    // Elliptic position against the rim: 1 on it. Fissures fade out before
+                    // the mesial and distal rims (the marginal ridges) and to a shallow notch
+                    // across the facial and lingual rims (where the buccal and lingual grooves
+                    // cross the cusp ridges).
+                    let rx = x / (ctx.half_md * if x >= 0.0 { ctx.rim[0] } else { ctx.rim[1] });
+                    let ry = (y - ctx.pole.1) * OCCLUSAL_SPREAD
+                        / (ctx.half_bl
+                            * if y >= ctx.pole.1 {
+                                ctx.rim[2]
+                            } else {
+                                ctx.rim[3]
+                            });
+                    let q = rx.hypot(ry);
+                    let t = ((q - 0.55) / 0.4).clamp(0.0, 1.0);
+                    let fade = t * t * (3.0 - 2.0 * t);
+                    let md_share = rx * rx / (rx * rx + ry * ry).max(1e-12);
+                    let marginal = 1.0 - fade * (0.55 + 0.45 * md_share);
+                    // Lobes meet in a shallow valley even with the grooves switched off; the
+                    // textbook groove paths deepen the seams they follow.
+                    let mut depth =
+                        FISSURE_DEPTH * (0.2 + 0.8 * ctx.groove) * (1.0 - 0.6 * ctx.wear);
+                    for g in &f.grooves {
+                        depth += groove_depth(g, x, y, ctx);
+                    }
+                    // A V with a rounded floor; deeper fissures open wider so their walls stay
+                    // within what the mesh can carry.
+                    let w = (FISSURE_WIDTH / ctx.sharp.sqrt()).max(depth / FISSURE_SLOPE);
+                    let e = 0.3 * w;
+                    // Each pair of the top lobes: distance (mm) to its seam, the height
+                    // difference over its gradient, weighted down as a third lobe rises over
+                    // the lower of the pair. The maximum over pairs is continuous where the
+                    // ranking of the lobes changes.
+                    let mut profile = 0.0f64;
+                    let mut near = 0.0f64;
+                    for (k, &ia) in top.iter().enumerate() {
+                        for &ib in &top[k + 1..] {
+                            let (ca, cb) = (&f.cusps[ia], &f.cusps[ib]);
+                            let diff = |x: f64, y: f64| {
+                                cone_height(ca, x, y, ctx, fossa_z)
+                                    - cone_height(cb, x, y, ctx, fossa_z)
+                            };
+                            const H: f64 = 0.02;
+                            let gx = (diff(x + H, y) - diff(x - H, y)) / (2.0 * H);
+                            let gy =
+                                (diff(x, y + H) - diff(x, y - H)) / (2.0 * H) / OCCLUSAL_SPREAD;
+                            let dist = (hs[ia] - hs[ib]).abs() / gx.hypot(gy).max(0.3);
+                            let rank = (-((h1 - hs[ia].min(hs[ib])) / 0.35).powi(2)).exp();
+                            let v = (-((dist * dist + e * e).sqrt() - e) / w).exp();
+                            profile = profile.max(v * rank);
+                            near = near.max((-(dist / (2.5 * w)).powi(2)).exp() * rank);
+                        }
+                    }
+                    // Round off the seams where they meet at the centre of the table: a
+                    // rounded central pit there, which the radial sampling around the pole
+                    // carries, instead of crossing V creases it cannot.
+                    let r_pole = (x - ctx.pole.0).hypot((y - ctx.pole.1) * OCCLUSAL_SPREAD);
+                    let t = (r_pole / 1.0).clamp(0.0, 1.0);
+                    let away = t * t * (3.0 - 2.0 * t);
+                    let floor_depth = 0.5 * depth * (-(r_pole / 1.1).powi(2)).exp();
+                    z -= (depth * profile * away + floor_depth * (1.0 - away)) * whole * marginal;
+                    // Pits sit where seams meet.
+                    let near = near.max(0.5 * (1.0 - away));
+                    for b in &f.blobs {
+                        let pit = blob_height(b, x, y, ctx);
+                        z += if pit < 0.0 { pit * near } else { pit };
+                    }
+                } else {
+                    for b in &f.blobs {
+                        z += blob_height(b, x, y, ctx);
+                    }
                 }
-                for b in &f.blobs {
-                    z += blob_height(b, x, y, ctx);
+                if ctx.wear > 0.0 {
+                    // Attrition: the cusp tips are ground into flat facets below the tallest
+                    // (worn) tip, the facet plane sinking with wear.
+                    let top = f
+                        .cusps
+                        .iter()
+                        .map(|c| relief(fossa_z, ctx.height, c.z_frac, ctx))
+                        .fold(f64::NEG_INFINITY, f64::max);
+                    let cap = top - 0.32 * ctx.wear * (top - fossa_z);
+                    z = -softmax(&[-z, -cap], 6.0);
                 }
                 z
             }
@@ -428,7 +647,10 @@ impl Field {
                 let slope = if dx >= 0.0 { f.slope_m } else { f.slope_d }
                     * ctx.cusp_factor
                     * (1.0 - 0.45 * ctx.wear);
-                let crest = crest_top - slope * softabs(dx, eps);
+                let mut crest = crest_top - slope * softabs(dx, eps);
+                if ctx.mamelons && !f.has_cusp {
+                    crest += mamelons(x, ctx);
+                }
                 let s = y - crest_y;
                 // The incisal edge is rounded, not a knife: both sides of the crest are smoothed
                 // over about a quarter millimetre (softplus), the crest height kept.
@@ -443,10 +665,11 @@ impl Field {
                 // Ridges join the soft structure of the crest, so use them additively here.
                 let mut ridge_z = f64::NEG_INFINITY;
                 for r in &f.ridges {
-                    ridge_z = ridge_z.max(ridge_height(r, x, y, ctx, fossa_z));
+                    ridge_z = ridge_z.max(ridge_height(r, x, y, ctx, fossa_z, false));
                 }
                 if ridge_z.is_finite() {
-                    z = z.max(ridge_z - 2.0 * softabs(s - 1.2, 1.0));
+                    // Soft union: a hard max leaves a crease the mesh cannot carry.
+                    z = softmax(&[z, ridge_z - 2.0 * softabs(s - 1.2, 1.0)], 8.0);
                 }
                 for g in &f.grooves {
                     z -= groove_depth(g, x, y, ctx);
@@ -496,6 +719,7 @@ pub(crate) struct SurfaceTuning {
     pub pole: [f64; 2],
     pub shoulder: [f64; 2],
     pub depressions: Vec<DepressionSpec>,
+    pub tubercles: Vec<TubercleSpec>,
 }
 
 pub(crate) struct SurfaceRequest<'a> {
@@ -511,6 +735,9 @@ pub(crate) struct SurfaceRequest<'a> {
     pub field: &'a Field,
     pub wear: f64,
     pub cusp_factor: f64,
+    pub groove: f64,
+    pub sharp: f64,
+    pub mamelons: bool,
 }
 
 /// A built surface: positions, triangles, the cervical loop, the pole vertex, and the row
@@ -526,6 +753,8 @@ pub(crate) struct BuiltSurface {
     pub table_start: usize,
     pub rows: usize,
     pub columns: usize,
+    /// One vertex per tubercle, at its designed centre.
+    pub tubercle_tips: Vec<u32>,
 }
 
 /// Resample a polyline at `n` points (endpoints included), equally spaced by chord length.
@@ -576,6 +805,10 @@ pub(crate) fn build_surface(req: &SurfaceRequest) -> BuiltSurface {
         pole: (tuning.pole[0] * req.md / 2.0, tuning.pole[1] * req.bl / 2.0),
         wear: req.wear,
         cusp_factor: req.cusp_factor,
+        groove: req.groove,
+        sharp: req.sharp,
+        mamelons: req.mamelons,
+        rim: tuning.kappa,
     };
 
     // Cervical outline: rounder than the height-of-contour outline, same character.
@@ -660,11 +893,18 @@ pub(crate) fn build_surface(req: &SurfaceRequest) -> BuiltSurface {
     // Dense samples of each column, and mean arc lengths per segment.
     const WALL_SAMPLES: usize = 48;
     const SHOULDER_SAMPLES: usize = 24;
-    const TABLE_SAMPLES: usize = 40;
+    const TABLE_SAMPLES: usize = 64;
     let mut wall_polys: Vec<Vec<DVec3>> = Vec::with_capacity(n);
     let mut shoulder_polys: Vec<Vec<DVec3>> = Vec::with_capacity(n);
     let mut table_polys: Vec<Vec<DVec3>> = Vec::with_capacity(n);
-    let mut pole_vertex_z = f64::INFINITY;
+    // The pole carries the field's own height (a pit there is sampled, not flattened into the
+    // lowest ring vertex), guarded like the inner table.
+    let z_floor_all = z_hoc.iter().copied().fold(f64::INFINITY, f64::min);
+    let pole_vertex_z = guarded(
+        req.field.height(ctx.pole.0, ctx.pole.1, &ctx),
+        z_floor_all,
+        0.4,
+    );
     let z_floor = z_hoc.iter().copied().fold(f64::INFINITY, f64::min);
     for i in 0..n {
         let (ct, st) = (thetas[i].cos(), thetas[i].sin());
@@ -693,11 +933,23 @@ pub(crate) fn build_surface(req: &SurfaceRequest) -> BuiltSurface {
                     * (-(dth / d.sigma).powi(2)).exp()
                     * (std::f64::consts::PI * lambda).sin().powi(2);
             }
+            for tb in &tuning.tubercles {
+                let dth = wrap_angle(thetas[i] - tb.theta) / tb.sigma_theta;
+                let dl = (lambda - tb.lambda) / tb.sigma_lambda;
+                // Fades to nothing at both ends of the shoulder.
+                let ends = (std::f64::consts::PI * lambda).sin();
+                // The tubercle, and the groove that parts it from the cusp above it.
+                let above = (lambda - tb.lambda - 1.8 * tb.sigma_lambda) / tb.sigma_lambda;
+                z += tb.height
+                    * (-dth * dth).exp()
+                    * ((-dl * dl).exp() - 0.45 * (-above * above).exp())
+                    * ends;
+            }
             shoulder.push(DVec3::new(ct * r, st * r, z));
         }
         let (rx, ry) = (ct * rr, st * rr);
         let dist_pole = ((ctx.pole.0 - rx).hypot(ctx.pole.1 - ry)).max(0.5);
-        let offset = 0.3f64.clamp(0.25 * dist_pole, 0.85 * dist_pole);
+        let offset = 0.2f64.clamp(0.15 * dist_pole, 0.85 * dist_pole);
         let u_end = 1.0 - offset / dist_pole;
         let mut table = Vec::with_capacity(TABLE_SAMPLES);
         for k in 0..TABLE_SAMPLES {
@@ -715,7 +967,6 @@ pub(crate) fn build_surface(req: &SurfaceRequest) -> BuiltSurface {
                 guarded(req.field.height(x, y, &ctx), level, 0.4),
             ));
         }
-        pole_vertex_z = pole_vertex_z.min(table[TABLE_SAMPLES - 1].z);
         wall_polys.push(wall);
         shoulder_polys.push(shoulder);
         table_polys.push(table);
@@ -728,9 +979,9 @@ pub(crate) fn build_surface(req: &SurfaceRequest) -> BuiltSurface {
     let (lw, ls, lt) = (mean(&wall_polys), mean(&shoulder_polys), mean(&table_polys));
     let budget =
         |w: f64| ((req.rows as f64) * w / (req.wall_weight * lw + ls + lt)).round() as usize;
-    let n_wall = budget(req.wall_weight * lw).clamp(20, 34);
-    let n_shoulder = budget(ls).clamp(8, 18);
-    let n_table = budget(lt).clamp(14, 26);
+    let n_wall = budget(req.wall_weight * lw).clamp(14, 28);
+    let n_shoulder = budget(ls).clamp(8, 16);
+    let n_table = budget(lt).clamp(20, 34);
 
     // Vertices, row by row, column by column: v(i, j) = i * rows + j.
     let rows = n_wall + n_shoulder + n_table - 2;
@@ -766,7 +1017,30 @@ pub(crate) fn build_surface(req: &SurfaceRequest) -> BuiltSurface {
         triangles.push([v(i, rows - 1), v(i + 1, rows - 1), pole]);
     }
 
+    let tubercle_tips = tuning
+        .tubercles
+        .iter()
+        .map(|tb| {
+            let i = (0..n)
+                .min_by(|&a, &b| {
+                    wrap_angle(thetas[a] - tb.theta)
+                        .abs()
+                        .total_cmp(&wrap_angle(thetas[b] - tb.theta).abs())
+                })
+                .unwrap_or(0);
+            let target = r_o[i] + tb.lambda * (r_r[i] - r_o[i]);
+            let j = (shoulder_start..table_start)
+                .min_by(|&a, &b| {
+                    let r = |j: usize| positions[i * rows + j].truncate().length();
+                    (r(a) - target).abs().total_cmp(&(r(b) - target).abs())
+                })
+                .unwrap_or(shoulder_start);
+            (i * rows + j) as u32
+        })
+        .collect();
+
     BuiltSurface {
+        tubercle_tips,
         positions,
         triangles,
         cervical,

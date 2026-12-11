@@ -257,3 +257,119 @@ fn preview_tooth_details() {
         println!("wrote {}", path.display());
     }
 }
+
+/// Review sheets of five reference teeth (16, 36, 14, 11, 13), 5 × 384 px each: occlusal
+/// (facial down), occlusal height contours (0.25 mm bands), facial, mesial and a
+/// mesio-facio-occlusal three-quarter view, crown up. Writes `NN-<tag>.png` into
+/// `$ANATOMY_SHOTS_DIR` (default `scratch/shots`), with `<tag>` from `$ANATOMY_SHOTS_TAG`
+/// (default `po`), so before/after sheets of an anatomy change can sit side by side. With
+/// `$ANATOMY_SHOTS_VARIANTS` set it renders the anatomic variants instead (Carabelli, wear,
+/// sharp grooves, mamelons, two- and three-cusp lower second premolars).
+#[test]
+#[ignore = "writes preview images and needs a GPU adapter"]
+fn preview_reference_teeth() {
+    let Some(mut gpu) = Headless::new() else {
+        println!("note: no GPU adapter available; preview not rendered");
+        return;
+    };
+    let dir = std::env::var_os("ANATOMY_SHOTS_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(shots_dir);
+    let tag = std::env::var("ANATOMY_SHOTS_TAG").unwrap_or_else(|_| "po".into());
+    std::fs::create_dir_all(&dir).unwrap();
+    let theme = RenderOptions::dark();
+    const SIZE: u32 = 384;
+    let variants = std::env::var_os("ANATOMY_SHOTS_VARIANTS").is_some();
+    let sheets: Vec<(u8, CrownParams, String)> = if variants {
+        let p = CrownParams::default;
+        vec![
+            (
+                16,
+                CrownParams {
+                    carabelli: true,
+                    ..p()
+                },
+                "16-carabelli".into(),
+            ),
+            (16, CrownParams { wear: 0.6, ..p() }, "16-starcie-60".into()),
+            (
+                36,
+                CrownParams {
+                    groove_depth: 1.8,
+                    sharpness: 1.6,
+                    ..p()
+                },
+                "36-ostre".into(),
+            ),
+            (
+                11,
+                CrownParams {
+                    mamelons: true,
+                    ..p()
+                },
+                "11-mamelony".into(),
+            ),
+            (
+                45,
+                CrownParams {
+                    lower_second_premolar_three_cusps: false,
+                    ..p()
+                },
+                "45-dwuguzkowy".into(),
+            ),
+            (45, p(), "45-trojguzkowy".into()),
+        ]
+    } else {
+        [16u8, 36, 14, 11, 13]
+            .into_iter()
+            .map(|c| (c, CrownParams::default(), format!("{c}-{tag}")))
+            .collect()
+    };
+    for (k, (code, params, name)) in sheets.into_iter().enumerate() {
+        let t = crown(Fdi::new(code).unwrap(), &params);
+        let bounds = t.mesh.bounds().unwrap();
+        let (z0, z1) = (bounds.max.z - 4.0, bounds.max.z);
+        let colors: Vec<[f32; 4]> = t
+            .mesh
+            .positions
+            .iter()
+            .map(|p| {
+                let f = (((p.z - z0) / (z1 - z0)) as f32).clamp(0.0, 1.0);
+                let band = ((p.z / 0.25).floor() as i64).rem_euclid(2) as f32;
+                let s = 0.75 + 0.25 * band;
+                [s * f, s * (1.0 - (2.0 * f - 1.0).abs()), s * (1.0 - f), 1.0]
+            })
+            .collect();
+        let shaded_id = MeshId(2000 + 2 * k as u64);
+        let banded_id = MeshId(2001 + 2 * k as u64);
+        gpu.upload(shaded_id, &MeshData::from_mesh(&t.mesh));
+        gpu.upload(banded_id, &MeshData::with_colors(&t.mesh, &colors).unwrap());
+        let item = |mesh, vertex_colors| DrawItem {
+            mesh,
+            color: ENAMEL,
+            opacity: 1.0,
+            visible: true,
+            vertex_colors,
+            clip: false,
+        };
+        let (shaded, banded) = (item(shaded_id, false), item(banded_id, true));
+        let views = [
+            (&shaded, look(Vec3::Z, Vec3::NEG_Y), 20.0),
+            (&banded, look(Vec3::Z, Vec3::NEG_Y), 20.0),
+            (&shaded, look(Vec3::Y, Vec3::Z), 22.0),
+            (&shaded, look(Vec3::X, Vec3::Z), 22.0),
+            (&shaded, look(Vec3::new(0.5, 0.8, 0.9), Vec3::Z), 24.0),
+        ];
+        let tiles: Vec<RgbaImage> = views
+            .iter()
+            .map(|(it, rot, d)| render(&mut gpu, it, &bounds, *rot, *d, SIZE, &theme))
+            .collect();
+        let path = dir.join(format!("{name}.png"));
+        compose(&tiles, 5, 1, SIZE).save(&path).unwrap();
+        println!(
+            "wrote {} ({} triangles)",
+            path.display(),
+            t.mesh.triangles.len()
+        );
+    }
+}
