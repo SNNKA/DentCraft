@@ -3,6 +3,7 @@
 use std::{
     cmp::Ordering,
     collections::{BinaryHeap, VecDeque},
+    sync::atomic::{AtomicBool, Ordering as AtomicOrdering},
 };
 
 use dentcraft_mesh::TriMesh;
@@ -94,6 +95,30 @@ pub fn inner_surface(
     axis: DVec3,
     params: &InnerSurfaceParams,
 ) -> Result<InnerSurface, DesignError> {
+    inner_surface_cancellable(mesh, region, margin, axis, params, &AtomicBool::new(false))
+}
+
+/// [`inner_surface`] that stops early once `cancel` is set (from another thread):
+/// the grid casting, offset, vertex clearance and face-correction loops poll the
+/// flag, and every phase boundary checks it, so a cancel returns
+/// [`DesignError::Cancelled`] within a fraction of the full run, never a
+/// partial surface.
+pub fn inner_surface_cancellable(
+    mesh: &TriMesh,
+    region: &[u32],
+    margin: &[DVec3],
+    axis: DVec3,
+    params: &InnerSurfaceParams,
+    cancel: &AtomicBool,
+) -> Result<InnerSurface, DesignError> {
+    let check = || {
+        if cancel.load(AtomicOrdering::Relaxed) {
+            Err(DesignError::Cancelled)
+        } else {
+            Ok(())
+        }
+    };
+    check()?;
     validate(params)?;
     let axis = unit_axis(axis)?;
     let frame = Frame::new(*margin.first().ok_or(DesignError::InvalidMargin)?, axis);
@@ -102,11 +127,15 @@ pub fn inner_surface(
     reject_margin_undercut(&polygon, frame, &prep, params.min_undercut_depth)?;
     reject_reversed_prep(&prep, frame.w)?;
     let mut grid = Grid::new(&polygon, params)?;
-    grid.cast(&polygon, frame, &prep);
+    check()?;
+    grid.cast(&polygon, frame, &prep, cancel);
+    check()?;
     grid.fill_holes()?;
-    let (mut result, distances) = triangulate(&polygon, frame, &grid, &prep)?;
+    let (mut result, distances) = triangulate(&polygon, frame, &grid, &prep, cancel)?;
+    check()?;
     grid.set_distances(&result.mesh, &distances, frame);
-    let heights = grid.offset(params);
+    let heights = grid.offset(params, cancel);
+    check()?;
     let boundary_len = result.boundary.len();
     let adjusted = result
         .mesh
@@ -117,6 +146,7 @@ pub fn inner_surface(
             if i < boundary_len {
                 return Ok((point, 0.0));
             }
+            check()?;
             let target = gap(distances[i], params);
             let mut start = point + frame.w * target;
             if let Some(j) = grid.exact_index(frame.project(point)) {
@@ -147,7 +177,15 @@ pub fn inner_surface(
         result.mesh.positions[i] = point;
         result.target_gaps[i] = target;
     }
-    correct_faces(&mut result, frame, &prep, mesh, params.min_undercut_depth)?;
+    correct_faces(
+        &mut result,
+        frame,
+        &prep,
+        mesh,
+        params.min_undercut_depth,
+        cancel,
+    )?;
+    check()?;
     // Bound the result: no vertex may stand off the scan by more than its gap
     // and MAX_LIFT_MM. The region is a fast first test; the whole scan (the
     // region can stop short of a wall or the margin) settles the rest.
@@ -287,7 +325,7 @@ impl Grid {
         self.origin + DVec2::new((i % self.nx) as f64, (i / self.nx) as f64) * self.step
     }
 
-    fn cast(&mut self, polygon: &Polygon, frame: Frame, prep: &Region) {
+    fn cast(&mut self, polygon: &Polygon, frame: Frame, prep: &Region, cancel: &AtomicBool) {
         let ceiling = prep
             .mesh
             .positions
@@ -299,7 +337,8 @@ impl Grid {
         self.cells.par_iter_mut().enumerate().for_each(|(i, cell)| {
             let p = origin + DVec2::new((i % nx) as f64, (i / nx) as f64) * step;
             cell.inside = polygon.contains(p);
-            if cell.inside {
+            // cancelled: the caller discards the grid, so the remaining rays are skipped
+            if cell.inside && !cancel.load(AtomicOrdering::Relaxed) {
                 cell.distance = polygon.distance(p);
                 if let Some(hit) = prep
                     .bvh
@@ -348,12 +387,12 @@ impl Grid {
         Ok(())
     }
 
-    fn offset(&self, params: &InnerSurfaceParams) -> Vec<f64> {
+    fn offset(&self, params: &InnerSurfaceParams, cancel: &AtomicBool) -> Vec<f64> {
         self.cells
             .par_iter()
             .enumerate()
             .map(|(i, cell)| {
-                if !cell.inside {
+                if !cell.inside || cancel.load(AtomicOrdering::Relaxed) {
                     return f64::NAN;
                 }
                 let g = gap(cell.distance, params);
@@ -398,8 +437,10 @@ fn refine(
     frame: Frame,
     step: f64,
     prep: &Region,
+    cancel: &AtomicBool,
 ) -> Result<(), DesignError> {
     use std::collections::HashMap;
+    let cancelled = || cancel.load(AtomicOrdering::Relaxed);
     // A planar patch already has exact linear interpolation, including its
     // immutable boundary; its ordinary grid needs no axial refinement.
     let normal = prep.mesh.triangle_cross(0).normalize();
@@ -438,7 +479,10 @@ fn refine(
         let mut edge_samples = Vec::new();
         let mut boundary_patches = Vec::new();
         let mut triangles = Vec::with_capacity(mesh.triangles.len() * 2);
-        for &tri in &mesh.triangles {
+        for (count, &tri) in mesh.triangles.iter().enumerate() {
+            if count % 1024 == 0 && cancelled() {
+                return Err(DesignError::Cancelled);
+            }
             let first_face = triangles.len();
             let h = tri.map(|v| heights[v as usize]);
             let lo = h.into_iter().fold(f64::INFINITY, f64::min);
@@ -595,6 +639,10 @@ fn refine(
                         let mut point = start + edge * t;
                         let mut solved_t = t;
                         for _ in 0..24 {
+                            // cancelled: the caller drops the mesh; stop solving
+                            if cancelled() {
+                                break;
+                            }
                             let p = frame.project(start + edge * t);
                             let Some(hit) =
                                 prep.bvh
@@ -631,6 +679,9 @@ fn refine(
                     .collect::<Vec<_>>()
             })
             .collect();
+        if cancelled() {
+            return Err(DesignError::Cancelled);
+        }
         for (index, point, distance) in solved {
             mesh.positions[index] = point;
             distances[index] = distance;
@@ -969,6 +1020,7 @@ fn correct_faces(
     prep: &Region,
     mesh: &TriMesh,
     noise: f64,
+    cancel: &AtomicBool,
 ) -> Result<(), DesignError> {
     let boundary = surface.boundary.len();
     // The scan patch around the margin, built at most once and only when a margin
@@ -998,6 +1050,9 @@ fn correct_faces(
     // round lifts the next stacked point below it: a 2 mm cliff of 0.025 mm levels
     // needs about 80 rounds.
     for _ in 0..256 {
+        if cancel.load(AtomicOrdering::Relaxed) {
+            return Err(DesignError::Cancelled);
+        }
         let corrections = surface
             .mesh
             .triangles
@@ -1209,7 +1264,15 @@ fn triangulate(
     frame: Frame,
     grid: &Grid,
     prep: &Region,
+    cancel: &AtomicBool,
 ) -> Result<(InnerSurface, Vec<f64>), DesignError> {
+    let check = || {
+        if cancel.load(AtomicOrdering::Relaxed) {
+            Err(DesignError::Cancelled)
+        } else {
+            Ok(())
+        }
+    };
     let mut mesh = TriMesh {
         positions: polygon.margin.clone(),
         triangles: Vec::new(),
@@ -1244,6 +1307,7 @@ fn triangulate(
     if conflict {
         return Err(DesignError::Triangulation);
     }
+    check()?;
     for face in cdt.inner_faces() {
         let v = face.vertices().map(|v| *v.data());
         let center = v
@@ -1259,8 +1323,10 @@ fn triangulate(
     if mesh.triangles.is_empty() {
         return Err(DesignError::Triangulation);
     }
+    check()?;
     let mut distances = surface_distances(&mesh, n, polygon);
-    refine(&mut mesh, &mut distances, n, frame, grid.step, prep)?;
+    check()?;
+    refine(&mut mesh, &mut distances, n, frame, grid.step, prep, cancel)?;
     Ok((
         InnerSurface {
             target_gaps: vec![0.0; mesh.positions.len()],
@@ -1359,6 +1425,56 @@ mod tests {
             assert!(n.length() > 0.0);
             assert!(n.dot(axis) <= 1e-9);
         }
+    }
+
+    #[test]
+    fn cancel_flag_stops_the_computation_early_without_a_result() {
+        let die = prepared_stump(&StumpParams::default()).unwrap();
+        let params = InnerSurfaceParams::default();
+        let run = |cancel: &AtomicBool| {
+            inner_surface_cancellable(
+                &die.mesh,
+                &die.region,
+                &die.margin,
+                DVec3::Z,
+                &params,
+                cancel,
+            )
+        };
+        // Two full runs: other tests share the CPU, so the flag is raised at a tenth of
+        // the faster one (surely mid-run) and the cancelled run is judged by the slower.
+        let runs: Vec<_> = (0..2)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                assert!(run(&AtomicBool::new(false)).is_ok());
+                start.elapsed()
+            })
+            .collect();
+        let (fast, slow) = (runs[0].min(runs[1]), runs[0].max(runs[1]));
+        // Raised before the call: nothing is computed.
+        let start = std::time::Instant::now();
+        assert_eq!(
+            run(&AtomicBool::new(true)).unwrap_err(),
+            DesignError::Cancelled
+        );
+        assert!(
+            start.elapsed() < fast / 10,
+            "{:?} of {fast:?}",
+            start.elapsed()
+        );
+        // Raised from another thread mid-run: the loops notice it quickly.
+        let cancel = AtomicBool::new(false);
+        let start = std::time::Instant::now();
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(fast / 10);
+                cancel.store(true, AtomicOrdering::Relaxed);
+            });
+            run(&cancel)
+        });
+        let elapsed = start.elapsed();
+        assert_eq!(result.unwrap_err(), DesignError::Cancelled);
+        assert!(elapsed < slow / 2, "{elapsed:?} of {slow:?}");
     }
 
     #[test]
@@ -1871,9 +1987,10 @@ mod tests {
             ..Default::default()
         };
         let mut grid = Grid::new(&polygon, &params).unwrap();
-        grid.cast(&polygon, frame, &prep);
+        grid.cast(&polygon, frame, &prep, &AtomicBool::new(false));
         grid.fill_holes().unwrap();
-        let (surface, _) = triangulate(&polygon, frame, &grid, &prep).unwrap();
+        let (surface, _) =
+            triangulate(&polygon, frame, &grid, &prep, &AtomicBool::new(false)).unwrap();
         for tri in &surface.mesh.triangles {
             let heights = tri.map(|i| frame.height(surface.mesh.positions[i as usize]));
             let span = heights.into_iter().fold(f64::NEG_INFINITY, f64::max)
