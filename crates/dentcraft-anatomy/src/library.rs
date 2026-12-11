@@ -843,6 +843,9 @@ pub(crate) fn build_crown(fdi: Fdi, params: &CrownParams) -> CrownTemplate {
     }
     if !landmarks.cusps.is_empty() {
         settle_cusp_summits(&mut positions, &triangles, &mut landmarks, &dims);
+        // Flooding can leave a steep step where a plateau meets the rim: round it again
+        // (smoothing towards the neighbours' mean never raises a new summit).
+        relax_creases(&mut positions, &triangles, &cervical);
     }
 
     // Quadrants 2 and 4: in the mouth +X = facial x occlusal points distally, so the
@@ -991,12 +994,21 @@ pub(crate) fn summits(positions: &[DVec3], neighbours: &[Vec<u32>], floor: f64) 
     out
 }
 
-/// Rounds creases sharper than the mesh can carry: where two triangles sharing an edge turn
-/// their normals more than ~100 degrees apart (a fissure or pit narrower than the sampling),
-/// the vertices around the edge move part of the way to their neighbours' mean height, a few
-/// passes at most. Only `Z` changes and the cervical loop stays put, so the table remains a
-/// graph over XY and every wall column keeps its ray.
+/// Rounds creases sharper than the mesh can carry, and keeps the crown radially star-shaped
+/// about its cervical centre (crown design certifies a seated template by that radial
+/// Jacobian): where two triangles sharing an edge turn their normals more than ~100 degrees
+/// apart (a fissure or pit narrower than the sampling), or a face turns towards the cervical
+/// centre (a fissure wall steeper than its view from the root), the vertices around it move
+/// part of the way to their neighbours' mean height, until none is left. Only `Z` changes
+/// and the cervical loop stays put, so the table remains a graph over XY and every wall
+/// column keeps its ray.
 fn relax_creases(positions: &mut [DVec3], triangles: &[[u32; 3]], cervical: &[u32]) {
+    let centre = cervical
+        .iter()
+        .map(|&v| positions[v as usize])
+        .sum::<DVec3>()
+        / cervical.len() as f64;
+    let origin = centre - DVec3::Z * 0.01;
     let neighbours = vertex_neighbours(positions.len(), triangles);
     let mut fixed = vec![false; positions.len()];
     for &v in cervical {
@@ -1009,12 +1021,16 @@ fn relax_creases(positions: &mut [DVec3], triangles: &[[u32; 3]], cervical: &[u3
             edge_tris.entry((a.min(b), a.max(b))).or_default().push(k);
         }
     }
-    for _ in 0..40 {
+    for _ in 0..200 {
         let normal = |k: usize| {
             let [a, b, c] = triangles[k].map(|v| positions[v as usize]);
             (b - a).cross(c - a).normalize_or_zero()
         };
         let mut sharp: Vec<u32> = Vec::new();
+        // A slope too steep for the radial view is a plane, which the neighbours' mean leaves
+        // as it is: such faces are flattened towards their own mean height instead, which
+        // spreads the drop over a wider band until every face clears the margin.
+        let mut flat = vec![(0.0f64, 0u32); positions.len()];
         for (&(a, b), tris) in &edge_tris {
             if tris.len() == 2 && normal(tris[0]).dot(normal(tris[1])) < -0.15 {
                 sharp.extend([a, b]);
@@ -1026,8 +1042,28 @@ fn relax_creases(positions: &mut [DVec3], triangles: &[[u32; 3]], cervical: &[u3
                 }
             }
         }
-        if sharp.is_empty() {
+        for t in triangles {
+            let [a, b, c] = t.map(|v| positions[v as usize]);
+            let cross = (b - a).cross(c - a);
+            let out = ((a + b + c) / 3.0 - origin).normalize_or_zero();
+            // A margin over the bare sign: the design seats, scales and thickens the crown.
+            if cross.dot(out) <= 0.1 * cross.length() {
+                let mean = (a.z + b.z + c.z) / 3.0;
+                for &v in t {
+                    let f = &mut flat[v as usize];
+                    f.0 += mean;
+                    f.1 += 1;
+                }
+            }
+        }
+        if sharp.is_empty() && flat.iter().all(|f| f.1 == 0) {
             return;
+        }
+        for (v, &(sum, n)) in flat.iter().enumerate() {
+            if n > 0 && !fixed[v] {
+                let q = &mut positions[v];
+                q.z += 0.5 * (sum / f64::from(n) - q.z);
+            }
         }
         sharp.sort_unstable();
         sharp.dedup();

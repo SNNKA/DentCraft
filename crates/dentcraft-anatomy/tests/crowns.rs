@@ -822,7 +822,7 @@ fn fold_overs(mesh: &TriMesh, min_dot: f64) -> usize {
 fn every_relief_setting_keeps_a_sound_open_crown() {
     let p = CrownParams::default;
     let mut cases: Vec<(u8, &str, CrownParams)> = Vec::new();
-    for code in [11u8, 13, 14, 16, 36, 45] {
+    for (code, _, _, _) in TABLE {
         for (name, p) in relief_variants() {
             cases.push((code, name, p));
         }
@@ -888,6 +888,13 @@ fn every_relief_setting_keeps_a_sound_open_crown() {
         // Sharp settings may crease more than the textbook crown (which keeps every crease
         // under ~110 degrees, see `no_triangle_faces_into_the_crown`), never fold over.
         assert_eq!(fold_overs(mesh, -0.6), 0, "{tag}: fold-over edges");
+        let radial = radial_folds(&t);
+        assert!(
+            radial.is_empty(),
+            "{tag}: {} faces turn towards the cervical centre, e.g. {:?}",
+            radial.len(),
+            radial.first()
+        );
     }
 }
 
@@ -915,4 +922,24 @@ fn mesh_dimensions_match_wheeler_within_three_tenths_of_a_millimetre() {
             }
         }
     }
+}
+
+/// Faces that turn away from the cervical centre (a point 0.01 mm above it): the crown design
+/// certifies a seated template this way, so a library crown must be radially star-shaped.
+fn radial_folds(t: &dentcraft_anatomy::CrownTemplate) -> Vec<DVec3> {
+    let n = t.cervical.len() as f64;
+    let centre = t
+        .cervical
+        .iter()
+        .map(|&v| t.mesh.positions[v as usize])
+        .sum::<DVec3>()
+        / n;
+    let origin = centre - DVec3::Z * 0.01;
+    (0..t.mesh.triangle_count())
+        .filter_map(|i| {
+            let [a, b, c] = t.mesh.triangle(i);
+            let g = (a + b + c) / 3.0;
+            (t.mesh.triangle_cross(i).dot(g - origin) <= 0.0).then_some(g)
+        })
+        .collect()
 }
