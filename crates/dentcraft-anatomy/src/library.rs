@@ -270,7 +270,9 @@ pub(crate) fn tooth_spec(fdi: Fdi) -> ToothSpec {
         },
         // ----- upper premolars -------------------------------------------------
         (true, 4) => ToothSpec {
-            outline: outline(2.35, 2.15, 0.14, 0.03, 0.35),
+            // Hexagonal occlusal outline: a broad, flat buccal half, mesial and distal sides
+            // converging to a narrower, rounded lingual half, its cusp a little mesial.
+            outline: outline(2.8, 3.0, 0.26, 0.03, 0.25),
             z_hoc: [0.65, 0.62, 0.24, 0.45],
             kappa: [0.62, 0.58, 0.74, 0.74],
             cej_lingual: -0.25,
@@ -701,7 +703,7 @@ fn carabelli() -> TubercleSpec {
         lambda: 0.30,
         sigma_theta: 0.16,
         sigma_lambda: 0.14,
-        height: 0.9,
+        height: 1.3,
     }
 }
 

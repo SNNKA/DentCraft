@@ -708,10 +708,14 @@ fn polar_offset_margin(
                 + 0.5 * values[k]
                 + 0.25 * values[wrap(k as isize + 1)]
         };
-        // Axial low-pass with `sigma` mm of arc (σ² = iterations / 2 rays²).
-        let mut height: Vec<f64> = rays_hit.iter().map(|r| r.1).collect();
+        // Axial low-pass with `sigma` mm of arc (σ² = iterations / 2 rays²),
+        // never below the margin point that set the ray: a ledge sunk under
+        // the margin slopes the closing band down over the tooth just outside
+        // the finish line, which then pokes into the crown (seating).
+        let lowest: Vec<f64> = rays_hit.iter().map(|r| r.1).collect();
+        let mut height = lowest.clone();
         for _ in 0..(2.0 * (sigma / fall).powi(2)).clamp(4.0, 40000.0) as usize {
-            height = (0..rays).map(|k| blur(&height, k)).collect();
+            height = (0..rays).map(|k| blur(&height, k).max(lowest[k])).collect();
         }
         // Where smoothing lifts or lowers the ledge off the margin, the cap
         // beside it is held to the thicker ramp target: widen the ledge by
@@ -2285,6 +2289,19 @@ mod tests {
                             .fold(f64::INFINITY, f64::min);
                         assert!(clearance >= t - 1e-9, "clearance {clearance}");
                     }
+                    // Never below the margin beside it: a sunk ledge slopes the
+                    // closing band down over the tooth outside the finish line.
+                    // (the margin point that set a ray lies within the dilation
+                    // pad of it, well inside 0.03 rad on a 4–5 mm outline)
+                    let beside = margin
+                        .iter()
+                        .filter(|p| {
+                            let turn = (polar.angle(**p) - polar.angle(*q)).rem_euclid(TAU);
+                            turn.min(TAU - turn) <= 0.03
+                        })
+                        .map(|p| p.z)
+                        .fold(f64::INFINITY, f64::min);
+                    assert!(q.z >= beside - 1e-9, "ledge {} below margin {beside}", q.z);
                     let arc = q.truncate().length() * TAU / ledge.len() as f64;
                     let fall = q.truncate().length() - next.truncate().length();
                     assert!(

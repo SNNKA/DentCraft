@@ -1017,6 +1017,8 @@ pub(crate) fn build_surface(req: &SurfaceRequest) -> BuiltSurface {
         triangles.push([v(i, rows - 1), v(i + 1, rows - 1), pole]);
     }
 
+    smooth_pole(&mut positions, n, rows, table_start, ctx.pole);
+
     let tubercle_tips = tuning
         .tubercles
         .iter()
@@ -1049,6 +1051,53 @@ pub(crate) fn build_surface(req: &SurfaceRequest) -> BuiltSurface {
         table_start,
         rows,
         columns: n,
+    }
+}
+
+/// Radius (mm, in XY about the pole) of the table cap whose heights are relaxed.
+const POLE_SMOOTH_RADIUS: f64 = 1.6;
+
+/// Relax the table heights next to the pole. Every column ends on its own ray a fraction of a
+/// millimetre from the pole, where the seams of neighbouring lobes cross at different depths:
+/// the rays sample them out of step and the pole fan turns that into a star of creases in the
+/// central fossa. Heights only (the table stays a graph over XY) and with a weight falling to
+/// zero by [`POLE_SMOOTH_RADIUS`], so the lobes, ridges and cusp tips further out keep their
+/// field heights exactly; the pole itself is relaxed too.
+fn smooth_pole(
+    positions: &mut [DVec3],
+    n: usize,
+    rows: usize,
+    table_start: usize,
+    pole: (f64, f64),
+) {
+    let pole_index = n * rows;
+    let weight = |p: DVec3| {
+        let t = ((p.x - pole.0).hypot(p.y - pole.1) / POLE_SMOOTH_RADIUS).clamp(0.0, 1.0);
+        1.0 - t * t * (3.0 - 2.0 * t)
+    };
+    let cells: Vec<(usize, f64)> = (0..n)
+        .flat_map(|i| (table_start..rows).map(move |j| i * rows + j))
+        .chain(std::iter::once(pole_index))
+        .map(|v| (v, weight(positions[v])))
+        .filter(|&(_, w)| w > 0.0)
+        .collect();
+    for _ in 0..40 {
+        let z: Vec<f64> = positions.iter().map(|p| p.z).collect();
+        for &(v, w) in &cells {
+            let mean = if v == pole_index {
+                (0..n).map(|i| z[i * rows + rows - 1]).sum::<f64>() / n as f64
+            } else {
+                let (i, j) = (v / rows, v % rows);
+                let up = if j + 1 < rows {
+                    z[v + 1]
+                } else {
+                    z[pole_index]
+                };
+                let side = z[((i + 1) % n) * rows + j] + z[((i + n - 1) % n) * rows + j];
+                (z[v - 1] + up + side) / 4.0
+            };
+            positions[v].z += 0.5 * w * (mean - z[v]);
+        }
     }
 }
 

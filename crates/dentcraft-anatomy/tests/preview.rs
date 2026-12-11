@@ -320,7 +320,7 @@ fn preview_reference_teeth() {
             (45, p(), "45-trojguzkowy".into()),
         ]
     } else {
-        [16u8, 36, 14, 11, 13]
+        [16u8, 26, 36, 14, 11, 13]
             .into_iter()
             .map(|c| (c, CrownParams::default(), format!("{c}-{tag}")))
             .collect()

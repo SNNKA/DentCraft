@@ -585,13 +585,19 @@ pub fn adapt_to_neighbours(
     let reference: Vec<_> = (0..outer.triangles.len())
         .map(|i| outer.triangle_cross(i))
         .collect();
-    let polar = Polar {
-        origin: centroid(&inner.mesh, &inner.boundary).unwrap(),
-        x: DVec3::X,
-        y: DVec3::Y,
-        z: axis,
-    };
-    check_faces(&outer, &reference, polar)?;
+    // The shallowest pole on the axis, from the margin centroid down, that
+    // certifies the input: a crown whose band was grown by [`contact_band`]
+    // can need one below the centroid.
+    let center = centroid(&inner.mesh, &inner.boundary).unwrap();
+    let polar = pole_depths()
+        .map(|depth| Polar {
+            origin: center - axis * depth,
+            x: DVec3::X,
+            y: DVec3::Y,
+            z: axis,
+        })
+        .find(|&polar| check_faces(&outer, &reference, polar).is_ok())
+        .ok_or(DesignError::CrownIntersection)?;
     let mut thickness = Thickness {
         inner,
         bvh: Bvh::build(&inner.mesh),
@@ -756,5 +762,360 @@ pub fn adapt_to_neighbours(
         min_occlusal_distance: distances[2],
         moved_area,
         thickness_ok,
+    })
+}
+
+/// Candidate pole depths (mm below the margin centroid, along the axis), shallowest first.
+fn pole_depths() -> impl Iterator<Item = f64> {
+    (0..=24).map(|k| 0.25 * f64::from(k))
+}
+
+/// Proximal contour of the cervical band, in mm.
+#[derive(Clone, Copy, Debug)]
+pub struct ContactBand {
+    /// Desired minimum signed distance to each neighbour; negative means light contact.
+    pub target: f64,
+    /// Arc half-width, at the contact radius, over which the bulge fades around the axis.
+    pub width: f64,
+    /// Axial span above the contact height over which the bulge fades out.
+    pub fade: f64,
+    /// Largest displacement of the contact point.
+    pub max_bulge: f64,
+}
+
+impl Default for ContactBand {
+    fn default() -> Self {
+        Self {
+            target: -0.02,
+            width: 3.0,
+            fade: 2.5,
+            max_bulge: 1.5,
+        }
+    }
+}
+
+/// Residual distances after [`contact_band`]; `None` where no neighbour was given.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ContactBandReport {
+    pub mesial_contact: Option<f64>,
+    pub distal_contact: Option<f64>,
+    /// Displacement of the mesial and distal contact points (0 when untouched).
+    pub mesial_bulge: f64,
+    pub distal_bulge: f64,
+}
+
+/// Grow the cervical band of a `build_crown` assembly toward its neighbours.
+///
+/// On a low preparation the proximal contact sits about 1 mm above the margin,
+/// where the cap's shape is set by the fitted cervical loop, not by the library
+/// tooth: scaling the template does not move it and the compact bump of
+/// [`adapt_to_neighbours`] folds the steep band next to the locked loop. Here
+/// the emergence profile itself is reshaped: every outer vertex moves along
+/// its own ray from the certificate pole, outward by `A·a(arc)·h(height)` in
+/// the horizontal, where `h` rises by smoothstep from 0 on the cervical loop to
+/// 1 at the contact height (where the neighbour comes closest to the axis near
+/// the crown's closest point) and falls back to 0 over `fade` above it, and `a`
+/// fades over `width` of arc around the axis. `A` is bisected until the
+/// minimum signed distance (vertices and face samples) meets `target` within
+/// 5 µm. Moving along pole rays scales each face's radial Jacobian
+/// det(a, b, c) by positive factors, so the radial certificate of the crown
+/// builder holds exactly; a face may still turn more than 90° from its input
+/// normal (as after fitting in `build_crown`) and is certified by the radial
+/// Jacobian alone. No thickness deficit and no crossing of the intaglio are
+/// allowed. A gap wider than `max_bulge` closes by
+/// `max_bulge`; a side already at or inside its target is left to
+/// [`adapt_to_neighbours`]. Inner and cervical vertices stay bit-for-bit; on
+/// error the crown is unchanged.
+pub fn contact_band(
+    crown: &mut Crown,
+    inner: &InnerSurface,
+    params: &CrownParams,
+    band: &ContactBand,
+    mesial: Option<&TriMesh>,
+    distal: Option<&TriMesh>,
+) -> Result<ContactBandReport, DesignError> {
+    if [band.target, band.width, band.fade, band.max_bulge]
+        .iter()
+        .any(|v| !v.is_finite())
+        || band.width <= 0.0
+        || band.fade <= 0.0
+        || band.max_bulge < 0.0
+    {
+        return Err(DesignError::InvalidParameter("contact band controls"));
+    }
+    validate_mesh(&crown.mesh)?;
+    validate_mesh(&inner.mesh)?;
+    for scan in [mesial, distal].into_iter().flatten() {
+        validate_mesh(scan)?;
+    }
+    let axis = unit_axis(inner.axis)?;
+    let inner_edges = validate_surface(&inner.mesh, &inner.boundary)?;
+    let offset = inner.mesh.positions.len();
+    if crown.mesh.positions.len() <= offset
+        || crown.mesh.positions[..offset] != inner.mesh.positions
+        || !crown.mesh.triangles.starts_with(&inner.mesh.triangles)
+        || crown.margin_vertices != inner.boundary
+        || !crown.mesh.is_closed()
+        || !crown.mesh.is_consistently_oriented()
+        || crown.mesh.signed_volume() <= 0.0
+    {
+        return Err(DesignError::InvalidCrownSurface);
+    }
+    let mut outer = TriMesh::new(
+        crown.mesh.positions[offset..].to_vec(),
+        crown
+            .mesh
+            .triangles
+            .iter()
+            .filter(|t| t.iter().all(|&v| v as usize >= offset))
+            .map(|t| t.map(|v| v - offset as u32))
+            .collect(),
+    );
+    let loops = outer.boundary_loops();
+    if loops.len() != 1 {
+        return Err(DesignError::InvalidCrownSurface);
+    }
+    let edges = validate_surface(&outer, &loops[0])?;
+    let mut locked = vec![false; outer.positions.len()];
+    for &v in &loops[0] {
+        locked[v as usize] = true;
+    }
+    let reference: Vec<_> = (0..outer.triangles.len())
+        .map(|i| outer.triangle_cross(i))
+        .collect();
+    let (x, y, _) = super::frame(axis, DVec3::X).or_else(|_| super::frame(axis, DVec3::Y))?;
+    // Any pole that certifies the input cap proves it radially single-valued;
+    // take the shallowest on the axis, from the margin centroid down (deeper
+    // poles tilt the rays and lift the band as it grows).
+    let center = centroid(&inner.mesh, &inner.boundary).unwrap();
+    let polar = pole_depths()
+        .map(|depth| Polar {
+            origin: center - axis * depth,
+            x,
+            y,
+            z: axis,
+        })
+        .find(|&polar| check_faces(&outer, &reference, polar).is_ok())
+        .ok_or(DesignError::CrownIntersection)?;
+    // Height of every outer vertex above the cervical loop at its own angle.
+    let cervical = polar.ordered(&outer, &loops[0])?;
+    let heights: Vec<f64> = outer
+        .positions
+        .iter()
+        .map(|&p| {
+            let angle = polar.angle(p);
+            let (a, b) = super::bracket(&cervical, angle);
+            let (pa, pb) = (
+                outer.positions[cervical[a].1 as usize],
+                outer.positions[cervical[b].1 as usize],
+            );
+            let base = pa.lerp(pb, super::angular_fraction(polar, pa, pb, angle));
+            (p - base).dot(axis)
+        })
+        .collect();
+    let mut thickness = Thickness {
+        inner,
+        bvh: Bvh::build(&inner.mesh),
+        margin: inner
+            .boundary
+            .iter()
+            .map(|&v| inner.mesh.positions[v as usize])
+            .collect(),
+        axis,
+        params,
+        cache: Vec::new(),
+    };
+    if thickness.measure(&outer).1 > 0.001 {
+        return Err(DesignError::CrownThickness {
+            deficit: thickness.measure(&outer).1,
+        });
+    }
+    let mut closed = crown.mesh.clone();
+    let mut report = ContactBandReport::default();
+    for (side, scan) in [mesial, distal].into_iter().enumerate() {
+        let Some(scan) = scan else { continue };
+        let bvh = Bvh::build(scan);
+        closed.positions[offset..].copy_from_slice(&outer.positions);
+        let base = outer.positions.clone();
+        let triangles = outer.triangles.clone();
+        // Minimum signed distance over vertices and the samples of faces that
+        // touch a moved vertex (all faces when nothing moved yet).
+        let gap = |positions: &[DVec3], moved: &[bool]| -> Option<f64> {
+            let mut closed = closed.clone();
+            closed.positions[offset..].copy_from_slice(positions);
+            let solid = Solid::new(&closed)?;
+            let vertices = positions
+                .par_iter()
+                .map(|&p| distance(p, scan, &bvh, Some(&solid)).0)
+                .reduce(|| f64::INFINITY, f64::min);
+            let faces = triangles
+                .par_iter()
+                .filter(|t| moved.is_empty() || t.iter().any(|&v| moved[v as usize]))
+                .map(|t| {
+                    let p = t.map(|v| positions[v as usize]);
+                    face_samples(p)
+                        .map(|w| {
+                            let q = p[0] * w[0] + p[1] * w[1] + p[2] * w[2];
+                            distance(q, scan, &bvh, Some(&solid)).0
+                        })
+                        .fold(f64::INFINITY, f64::min)
+                })
+                .reduce(|| f64::INFINITY, f64::min);
+            Some(vertices.min(faces))
+        };
+        let solid = Solid::new(&closed).ok_or(DesignError::InvalidCrownSurface)?;
+        let Some((seed, start)) = (0..base.len())
+            .filter(|&v| !locked[v])
+            .map(|v| (v, distance(base[v], scan, &bvh, Some(&solid)).0))
+            .filter(|v| v.1.is_finite())
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+        else {
+            continue;
+        };
+        let measured = gap(&base, &[]).unwrap_or(start);
+        let mut residual = measured;
+        let mut bulge = 0.0;
+        if measured > band.target + 0.005 {
+            let seed_angle = polar.angle(base[seed]);
+            let seed_radius = (base[seed] - polar.origin).reject_from(axis).length();
+            let turn = |p: DVec3| {
+                (polar.angle(p) - seed_angle + std::f64::consts::PI)
+                    .rem_euclid(std::f64::consts::TAU)
+                    - std::f64::consts::PI
+            };
+            let height_at = |p: DVec3| {
+                let angle = polar.angle(p);
+                let (a, b) = super::bracket(&cervical, angle);
+                let (pa, pb) = (base[cervical[a].1 as usize], base[cervical[b].1 as usize]);
+                (p - pa.lerp(pb, super::angular_fraction(polar, pa, pb, angle))).dot(axis)
+            };
+            // Contact height: where the neighbour, within half the band width
+            // of the seed's angle, comes closest to the axis. The crown's own
+            // closest point can sit right on the locked loop, where growing
+            // out would overhang.
+            let window = 0.5 * band.width / seed_radius.max(1.0);
+            let contact = scan
+                .positions
+                .iter()
+                .filter(|&&q| turn(q).abs() <= window)
+                .map(|&q| ((q - polar.origin).reject_from(axis).length(), height_at(q)))
+                .filter(|v| v.1 > 0.0)
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map_or(heights[seed], |v| v.1)
+                .max(heights[seed])
+                .max(0.2);
+            let weights: Vec<f64> = base
+                .iter()
+                .enumerate()
+                .map(|(v, &p)| {
+                    if locked[v] {
+                        return 0.0;
+                    }
+                    let around = falloff(turn(p).abs() * seed_radius / band.width);
+                    let h = heights[v];
+                    let along = if h <= contact {
+                        let t = (h / contact).clamp(0.0, 1.0);
+                        t * t * (3.0 - 2.0 * t)
+                    } else {
+                        falloff((h - contact) / band.fade)
+                    };
+                    around * along
+                })
+                .collect();
+            // Each vertex moves along its own ray from the certificate pole,
+            // scaled so the horizontal part is `amount·weight`. Next to the
+            // locked loop band faces hold the pole almost in their plane; any
+            // other direction would flip them at the first micrometre.
+            let pole = polar.origin - axis * 0.01;
+            let rays: Vec<DVec3> = base
+                .iter()
+                .map(|&p| {
+                    let r = p - pole;
+                    let across = r.reject_from(axis).length();
+                    if across > 1e-6 {
+                        r / across
+                    } else {
+                        DVec3::ZERO
+                    }
+                })
+                .collect();
+            // Certified by the radial Jacobian alone: the reference of each
+            // face is its own ray from the pole.
+            let radial_reference: Vec<DVec3> = (0..triangles.len())
+                .map(|i| {
+                    let [a, b, c] = outer.triangle(i);
+                    (a + b + c) / 3.0 - pole
+                })
+                .collect();
+            let moved: Vec<bool> = weights.iter().map(|&w| w > 0.0).collect();
+            let mut trial = |amount: f64, outer: &mut TriMesh| -> Option<f64> {
+                for (v, p) in outer.positions.iter_mut().enumerate() {
+                    *p = base[v] + rays[v] * (amount * weights[v]);
+                }
+                if check_faces(outer, &radial_reference, polar).is_err()
+                    || thickness.measure(outer).1 > 0.001
+                {
+                    return None;
+                }
+                gap(&outer.positions, &moved)
+            };
+            // Bisection on the bulge: the residual falls as the band grows.
+            let (mut lo, mut hi) = (0.0, band.max_bulge);
+            let mut best = (0.0, measured);
+            let mut amount = (measured - band.target).clamp(0.0, band.max_bulge);
+            for _ in 0..30 {
+                match trial(amount, &mut outer) {
+                    Some(d) if d >= band.target => {
+                        lo = amount;
+                        best = (amount, d);
+                        if d - band.target <= 0.005 {
+                            break;
+                        }
+                    }
+                    Some(d) if d >= band.target - 0.005 => {
+                        best = (amount, d);
+                        break;
+                    }
+                    _ => hi = amount,
+                }
+                if hi - lo < 1e-4 {
+                    break;
+                }
+                amount = 0.5 * (lo + hi);
+            }
+            for (v, p) in outer.positions.iter_mut().enumerate() {
+                *p = base[v] + rays[v] * (best.0 * weights[v]);
+            }
+            (bulge, residual) = best;
+        }
+        if side == 0 {
+            report.mesial_contact = Some(residual);
+            report.mesial_bulge = bulge;
+        } else {
+            report.distal_contact = Some(residual);
+            report.distal_bulge = bulge;
+        }
+    }
+    if !radial_ok(&outer, polar.origin - axis * 0.01) {
+        return Err(DesignError::CrownIntersection);
+    }
+    check_crossings(&outer, &inner.mesh, &thickness.bvh, &edges, &inner_edges)?;
+    let mut result = crown.mesh.clone();
+    result.positions[offset..].copy_from_slice(&outer.positions);
+    if result.signed_volume() <= 0.0 {
+        return Err(DesignError::CrownIntersection);
+    }
+    crown.mesh = result;
+    Ok(report)
+}
+
+/// Positive, non-degenerate radial Jacobian of every face about `pole`.
+fn radial_ok(mesh: &TriMesh, pole: DVec3) -> bool {
+    (0..mesh.triangles.len()).into_par_iter().all(|i| {
+        let cross = mesh.triangle_cross(i);
+        let [a, b, c] = mesh.triangle(i);
+        cross.is_finite()
+            && cross.length_squared() >= 1e-24
+            && cross.dot((a + b + c) / 3.0 - pole) > 0.0
     })
 }

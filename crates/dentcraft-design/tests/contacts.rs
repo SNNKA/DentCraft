@@ -1,7 +1,7 @@
 use dentcraft_design::{
-    AdaptParams, Crown, CrownParams, InnerSurface, InnerSurfaceParams, PreparedStump, StumpParams,
-    adapt_to_neighbours, auto_placement, build_crown, inner_surface, prepared_stump,
-    signed_distance_map, synthetic::crown_template,
+    AdaptParams, ContactBand, Crown, CrownParams, InnerSurface, InnerSurfaceParams, PreparedStump,
+    StumpParams, adapt_to_neighbours, auto_placement, build_crown, contact_band, inner_surface,
+    prepared_stump, signed_distance_map, synthetic::crown_template,
 };
 use dentcraft_mesh::{Bvh, TriMesh};
 use glam::{DQuat, DVec3};
@@ -185,6 +185,83 @@ fn scene_contacts_and_grid_thickness() {
             .all(|(a, b)| a.distance(*b) <= 1.0 + 1e-10)
     );
     verification::verify(&crown, &inner, &die, &params);
+}
+
+#[test]
+fn contact_band_closes_low_proximal_gaps() {
+    let (die, inner, mut crown, params) = scene();
+    let before = crown.mesh.positions.clone();
+    let offset = inner.mesh.positions.len();
+    let outer = &before[offset..];
+    let right = outer.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
+    let left = outer.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+    let bottom = outer.iter().map(|p| p.z).fold(f64::INFINITY, f64::min);
+    // Neighbours standing low beside the band, 0.6 and 0.5 mm away at their closest.
+    let mesial = tooth(DVec3::new(right + 0.6 + 2.0, 0.0, bottom + 1.0), 16);
+    let distal = tooth(DVec3::new(left - 0.5 - 2.0, 0.0, bottom + 1.0), 16);
+    let gap = |crown: &Crown, scan: &TriMesh| {
+        let vertices: Vec<u32> = (offset as u32..crown.mesh.positions.len() as u32).collect();
+        signed_distance_map(&crown.mesh, &vertices, scan, &Bvh::build(scan))
+            .into_iter()
+            .fold(f64::INFINITY, f64::min)
+    };
+    assert!(gap(&crown, &mesial) > 0.3 && gap(&crown, &distal) > 0.3);
+    let band = ContactBand::default();
+    let report = contact_band(
+        &mut crown,
+        &inner,
+        &params,
+        &band,
+        Some(&mesial),
+        Some(&distal),
+    )
+    .unwrap();
+    eprintln!("contact band: {report:?}");
+    for (reported, scan) in [
+        (report.mesial_contact, &mesial),
+        (report.distal_contact, &distal),
+    ] {
+        let reported = reported.unwrap();
+        assert!((reported - band.target).abs() <= 0.005, "{report:?}");
+        // vertices alone never sit deeper than the sampled faces
+        assert!(gap(&crown, scan) >= reported - 1e-9, "{report:?}");
+    }
+    assert!(report.mesial_bulge > 0.0 && report.distal_bulge > 0.0);
+    // intaglio and the cervical loop stay bit-for-bit
+    assert_eq!(&before[..offset], &crown.mesh.positions[..offset]);
+    let loop_vertices = {
+        let outer = TriMesh::new(
+            crown.mesh.positions[offset..].to_vec(),
+            crown
+                .mesh
+                .triangles
+                .iter()
+                .filter(|t| t.iter().all(|&v| v as usize >= offset))
+                .map(|t| t.map(|v| v - offset as u32))
+                .collect(),
+        );
+        outer.boundary_loops().remove(0)
+    };
+    for v in loop_vertices {
+        assert_eq!(
+            before[offset + v as usize],
+            crown.mesh.positions[offset + v as usize]
+        );
+    }
+    verification::verify(&crown, &inner, &die, &params);
+    // the contact solver accepts the grown band and keeps the contacts
+    let adapted = adapt_to_neighbours(
+        &mut crown,
+        &inner,
+        &params,
+        &AdaptParams::default(),
+        Some(&mesial),
+        Some(&distal),
+        None,
+    )
+    .unwrap();
+    assert!((adapted.mesial_contact.unwrap() + 0.02).abs() <= 0.005);
+    assert!((adapted.distal_contact.unwrap() + 0.02).abs() <= 0.005);
 }
 
 #[test]
