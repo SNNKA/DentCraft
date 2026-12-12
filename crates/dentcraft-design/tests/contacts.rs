@@ -1,7 +1,8 @@
 use dentcraft_design::{
     AdaptParams, ContactBand, Crown, CrownParams, InnerSurface, InnerSurfaceParams, PreparedStump,
-    StumpParams, adapt_to_neighbours, auto_placement, build_crown, contact_band, inner_surface,
-    prepared_stump, signed_distance_map, synthetic::crown_template,
+    StumpParams, adapt_to_neighbours, auto_placement, build_crown, contact_band,
+    contact_band_guarded, inner_surface, prepared_stump, signed_distance_map,
+    synthetic::crown_template,
 };
 use dentcraft_mesh::{Bvh, TriMesh};
 use glam::{DQuat, DVec3};
@@ -640,4 +641,97 @@ fn perf_adapt_300k() {
     assert!((report.mesial_contact.unwrap() + 0.02).abs() < 0.005);
     assert!((report.distal_contact.unwrap() + 0.02).abs() < 0.005);
     assert!(elapsed.as_secs_f64() < 1.5, "adaptation took {elapsed:?}");
+}
+
+#[test]
+fn contact_band_lifts_the_contact_toward_the_occlusal_third() {
+    let (die, inner, crown, params) = scene();
+    let offset = inner.mesh.positions.len();
+    let outer = &crown.mesh.positions[offset..];
+    let right = outer.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
+    let left = outer.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+    let bottom = outer.iter().map(|p| p.z).fold(f64::INFINITY, f64::min);
+    let mesial = tooth(DVec3::new(right + 0.6 + 2.0, 0.0, bottom + 1.0), 16);
+    let distal = tooth(DVec3::new(left - 0.5 - 2.0, 0.0, bottom + 1.0), 16);
+    let run = |ratio: Option<f64>| {
+        let mut crown = crown.clone();
+        let band = ContactBand {
+            contact_height_ratio: ratio,
+            ..ContactBand::default()
+        };
+        let report = contact_band(
+            &mut crown,
+            &inner,
+            &params,
+            &band,
+            Some(&mesial),
+            Some(&distal),
+        )
+        .unwrap();
+        (crown, report)
+    };
+    let (unchanged, low) = run(None);
+    let (lifted, high) = run(Some(0.6));
+    eprintln!("contact height: free {low:?}, lifted {high:?}");
+    // `None` keeps the contact where the neighbour comes closest to the axis
+    let (again, _) = run(None);
+    assert_eq!(unchanged.mesh.positions, again.mesh.positions);
+    for (reported, height_low, height_high) in [
+        (
+            high.mesial_contact,
+            low.mesial_contact_height,
+            high.mesial_contact_height,
+        ),
+        (
+            high.distal_contact,
+            low.distal_contact_height,
+            high.distal_contact_height,
+        ),
+    ] {
+        assert!((reported.unwrap() + 0.02).abs() <= 0.005, "{high:?}");
+        assert!(height_high > height_low + 0.5, "{low:?} {high:?}");
+    }
+    verification::verify(&lifted, &inner, &die, &params);
+}
+
+#[test]
+fn contact_band_stops_before_an_obstacle() {
+    let (die, inner, crown, params) = scene();
+    let offset = inner.mesh.positions.len();
+    let outer = &crown.mesh.positions[offset..];
+    let right = outer.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
+    let bottom = outer.iter().map(|p| p.z).fold(f64::INFINITY, f64::min);
+    let mesial = tooth(DVec3::new(right + 0.6 + 2.0, 0.0, bottom + 1.0), 16);
+    // a part of the neighbour the measured patch does not show, 0.3 mm off the crown
+    let hidden = plane(
+        DVec3::new(right + 0.3, 0.0, bottom + 1.0),
+        DVec3::NEG_X,
+        6.0,
+    );
+    let run = |obstacle: Option<&TriMesh>| {
+        let mut crown = crown.clone();
+        let report = contact_band_guarded(
+            &mut crown,
+            &inner,
+            &params,
+            &ContactBand::default(),
+            Some(&mesial),
+            None,
+            [obstacle, None],
+        )
+        .unwrap();
+        (crown, report)
+    };
+    let (_, free) = run(None);
+    let (guarded, report) = run(Some(&hidden));
+    eprintln!("obstacle: free {free:?}, guarded {report:?}");
+    assert!((free.mesial_contact.unwrap() + 0.02).abs() <= 0.005);
+    // the band stops short of the obstacle (0.3 mm + 0.05 mm allowance), leaving the contact open
+    assert!(report.mesial_contact.unwrap() > 0.2, "{report:?}");
+    assert!(
+        guarded.mesh.positions[offset..]
+            .iter()
+            .all(|p| p.x <= right + 0.3 + 0.05 + 1e-9)
+    );
+    verification::verify(&guarded, &inner, &die, &params);
 }

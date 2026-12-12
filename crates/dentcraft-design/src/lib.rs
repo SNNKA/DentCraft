@@ -22,7 +22,7 @@ pub use axis::{
 };
 pub use contacts::{
     AdaptParams, AdaptReport, CONTACT_TOLERANCE_MM, ContactBand, ContactBandReport,
-    adapt_to_neighbours, contact_band, signed_distance_map,
+    adapt_to_neighbours, contact_band, contact_band_guarded, signed_distance_map,
 };
 pub use crown::contacts;
 pub use crown::{

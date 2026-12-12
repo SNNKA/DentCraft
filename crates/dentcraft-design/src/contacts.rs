@@ -765,6 +765,13 @@ pub fn adapt_to_neighbours(
     })
 }
 
+/// Height slice (mm) of the contact height search in [`contact_band`].
+const CONTACT_SLICE: f64 = 0.25;
+/// Share of `max_bulge` a contact height candidate may need: the radial gap
+/// of a slice underestimates the distance the band has to cover (pole rays
+/// tilt up), so a candidate at the full limit tends to stay open.
+const CONTACT_REACH: f64 = 0.85;
+
 /// Step (mm) of the bulge march in [`contact_band`].
 const MARCH_STEP: f64 = 0.1;
 
@@ -793,6 +800,19 @@ pub struct ContactBand {
     pub max_emergence_slope: Option<f64>,
     /// Height above the cervical loop governed by `max_emergence_slope` (mm).
     pub emergence_height: f64,
+    /// Lowest contact height as a fraction of the local crown height: the
+    /// highest outer vertex above the cervical loop within half the band
+    /// width of the contact's angle (the proximal marginal ridge). Clinically
+    /// the proximal contact of a posterior tooth sits in the occlusal third or
+    /// at the junction of the occlusal and middle thirds, so about 0.6–0.7.
+    /// A fraction rather than millimetres, because the crown height over the
+    /// proximal margin ranges from ~3 mm on a short preparation to ~7 mm, and
+    /// a fixed height is either too low on a tall crown or reaches the ridge
+    /// on a short one. The band then rises gently from the loop to the
+    /// contact (smoothstep, flat at the loop) and fades out above it before
+    /// the ridge. `None` — the contact sits where the neighbour comes closest
+    /// to the axis (on a low preparation often right above the margin).
+    pub contact_height_ratio: Option<f64>,
 }
 
 impl Default for ContactBand {
@@ -804,6 +824,7 @@ impl Default for ContactBand {
             max_bulge: 1.5,
             max_emergence_slope: None,
             emergence_height: 1.0,
+            contact_height_ratio: None,
         }
     }
 }
@@ -820,6 +841,9 @@ pub struct ContactBandReport {
     /// (the contact may then stay open: the report keeps the residual gap).
     pub mesial_emergence_capped: bool,
     pub distal_emergence_capped: bool,
+    /// Contact height above the cervical loop the band peaked at (mm; 0 when untouched).
+    pub mesial_contact_height: f64,
+    pub distal_contact_height: f64,
 }
 
 /// Grow the cervical band of a `build_crown` assembly toward its neighbours.
@@ -852,6 +876,24 @@ pub fn contact_band(
     mesial: Option<&TriMesh>,
     distal: Option<&TriMesh>,
 ) -> Result<ContactBandReport, DesignError> {
+    contact_band_guarded(crown, inner, params, band, mesial, distal, [None, None])
+}
+
+/// [`contact_band`] with obstacles: for each side, the whole neighbour around
+/// the contact. The signed distance needs a patch that faces the crown (the
+/// sign comes from the nearest face normal), so the measured neighbour lacks
+/// its ridge and top; a large bulge could pass through them unseen. No vertex
+/// may travel along its ray across an obstacle face by more than the contact
+/// depth (`-target`) plus 0.03 mm; the bulge stops growing before that.
+pub fn contact_band_guarded(
+    crown: &mut Crown,
+    inner: &InnerSurface,
+    params: &CrownParams,
+    band: &ContactBand,
+    mesial: Option<&TriMesh>,
+    distal: Option<&TriMesh>,
+    obstacles: [Option<&TriMesh>; 2],
+) -> Result<ContactBandReport, DesignError> {
     if [
         band.target,
         band.width,
@@ -868,12 +910,15 @@ pub fn contact_band(
         || band
             .max_emergence_slope
             .is_some_and(|k| !k.is_finite() || k < 0.0)
+        || band
+            .contact_height_ratio
+            .is_some_and(|r| !(0.0..=0.9).contains(&r))
     {
         return Err(DesignError::InvalidParameter("contact band controls"));
     }
     validate_mesh(&crown.mesh)?;
     validate_mesh(&inner.mesh)?;
-    for scan in [mesial, distal].into_iter().flatten() {
+    for scan in [mesial, distal].into_iter().chain(obstacles).flatten() {
         validate_mesh(scan)?;
     }
     let axis = unit_axis(inner.axis)?;
@@ -1004,6 +1049,7 @@ pub fn contact_band(
         let mut residual = measured;
         let mut bulge = 0.0;
         let mut capped = false;
+        let mut contact_height = 0.0;
         if measured > band.target + 0.005 {
             let seed_angle = polar.angle(base[seed]);
             let seed_radius = (base[seed] - polar.origin).reject_from(axis).length();
@@ -1033,6 +1079,67 @@ pub fn contact_band(
                 .map_or(heights[seed], |v| v.1)
                 .max(heights[seed])
                 .max(0.2);
+            let (contact, fade) = match band.contact_height_ratio {
+                None => (contact, band.fade),
+                Some(ratio) => {
+                    let radius = |p: DVec3| (p - polar.origin).reject_from(axis).length();
+                    // the proximal marginal ridge: the highest vertex in the window
+                    let top = base
+                        .iter()
+                        .enumerate()
+                        .filter(|&(v, &p)| !locked[v] && turn(p).abs() <= window)
+                        .map(|(v, _)| heights[v])
+                        .fold(0.0, f64::max);
+                    // Radial gap between the neighbour and the crown in height
+                    // slices of the window: the band has to grow by about
+                    // `gap` at the contact, so `gap / height` is the emergence
+                    // slope it needs there.
+                    let slices = (top / CONTACT_SLICE).ceil() as usize;
+                    let mut near = vec![f64::INFINITY; slices];
+                    let mut out = vec![f64::NEG_INFINITY; slices];
+                    for &q in &scan.positions {
+                        let h = height_at(q);
+                        if h >= 0.0 && h < top && turn(q).abs() <= window {
+                            let k = (h / CONTACT_SLICE) as usize;
+                            near[k] = near[k].min(radius(q));
+                        }
+                    }
+                    for (v, &p) in base.iter().enumerate() {
+                        let h = heights[v];
+                        if !locked[v] && h >= 0.0 && h < top && turn(p).abs() <= window {
+                            let k = (h / CONTACT_SLICE) as usize;
+                            out[k] = out[k].max(radius(p));
+                        }
+                    }
+                    // a coarse mesh leaves slices without vertices
+                    fill_gaps(&mut near);
+                    fill_gaps(&mut out);
+                    // (slice middle, gap); the middle rather than the neighbour's
+                    // closest point keeps the contact as high as the slice allows
+                    let candidates: Vec<(f64, f64)> = (0..slices)
+                        .map(|k| ((k as f64 + 0.5) * CONTACT_SLICE, near[k] - out[k]))
+                        .filter(|&(h, gap)| {
+                            h >= 0.2 && gap.is_finite() && gap <= CONTACT_REACH * band.max_bulge
+                        })
+                        .collect();
+                    let slope = |c: &&(f64, f64)| c.1.max(0.0) / c.0;
+                    let floor = ratio * top;
+                    let contact = candidates
+                        .iter()
+                        .filter(|c| c.0 >= floor)
+                        .min_by(|a, b| slope(a).total_cmp(&slope(b)))
+                        .or_else(|| {
+                            candidates
+                                .iter()
+                                .min_by(|a, b| slope(a).total_cmp(&slope(b)))
+                        })
+                        .map_or(contact, |c| c.0);
+                    // fade out before the ridge: pole rays there point up and
+                    // would lift the occlusal table
+                    (contact, band.fade.min(top - contact).max(0.5))
+                }
+            };
+            contact_height = contact;
             let weights: Vec<f64> = base
                 .iter()
                 .enumerate()
@@ -1046,7 +1153,7 @@ pub fn contact_band(
                         let t = (h / contact).clamp(0.0, 1.0);
                         t * t * (3.0 - 2.0 * t)
                     } else {
-                        falloff((h - contact) / band.fade)
+                        falloff((h - contact) / fade)
                     };
                     around * along
                 })
@@ -1084,7 +1191,30 @@ pub fn contact_band(
                 })
                 .collect();
             let shift = |amount: f64, v: usize| (amount * weights[v]).min(caps[v]);
+            // How far each moved vertex may travel along its ray before it
+            // crosses the obstacle deeper than the contact itself.
+            let free: Vec<f64> = match obstacles[side] {
+                None => vec![f64::INFINITY; base.len()],
+                Some(obstacle) => {
+                    let obstacle_bvh = Bvh::build(obstacle);
+                    let allowance = (-band.target).max(0.0) + 0.03;
+                    (0..base.len())
+                        .into_par_iter()
+                        .map(|v| {
+                            if !moved[v] {
+                                return f64::INFINITY;
+                            }
+                            obstacle_bvh
+                                .raycast(obstacle, base[v], rays[v])
+                                .map_or(f64::INFINITY, |hit| hit.t + allowance)
+                        })
+                        .collect()
+                }
+            };
             let mut trial = |amount: f64, outer: &mut TriMesh| -> Option<f64> {
+                if (0..base.len()).any(|v| shift(amount, v) > free[v]) {
+                    return None;
+                }
                 for (v, p) in outer.positions.iter_mut().enumerate() {
                     *p = base[v] + rays[v] * shift(amount, v);
                 }
@@ -1143,10 +1273,12 @@ pub fn contact_band(
             report.mesial_contact = Some(residual);
             report.mesial_bulge = bulge;
             report.mesial_emergence_capped = capped;
+            report.mesial_contact_height = contact_height;
         } else {
             report.distal_contact = Some(residual);
             report.distal_bulge = bulge;
             report.distal_emergence_capped = capped;
+            report.distal_contact_height = contact_height;
         }
     }
     if !radial_ok(&outer, polar.origin - axis * 0.01) {
@@ -1160,6 +1292,21 @@ pub fn contact_band(
     }
     crown.mesh = result;
     Ok(report)
+}
+
+/// Non-finite entries between two finite ones, linearly interpolated; the
+/// ends stay as they are.
+fn fill_gaps(values: &mut [f64]) {
+    let known: Vec<usize> = (0..values.len())
+        .filter(|&k| values[k].is_finite())
+        .collect();
+    for pair in known.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        for k in a + 1..b {
+            let t = (k - a) as f64 / (b - a) as f64;
+            values[k] = values[a] + (values[b] - values[a]) * t;
+        }
+    }
 }
 
 /// Positive, non-degenerate radial Jacobian of every face about `pole`.
