@@ -741,6 +741,92 @@ fn adjust_features(fdi: Fdi, p: &CrownParams, spec: &mut ToothSpec) {
     }
 }
 
+/// How much the per-feature corrections raise the occlusal surface of one crown, point by point:
+/// the corrected minus the uncorrected occlusal field, in the template frame. A caller that squeezes
+/// the relief into a small space (lower the table, keep the walls) can squeeze the uncorrected
+/// relief and add the lift back whole, so a raised cusp stands as far above the rest as it was
+/// raised. Approximate where the occlusal field blends into the walls (the rim, a few tenths of a
+/// millimetre).
+pub struct FeatureLift {
+    corrected: Field,
+    plain: Field,
+    ctx: FieldCtx,
+    mirrored: bool,
+    scale: f64,
+}
+
+impl FeatureLift {
+    /// `None` when `params` (sanitised) carry no height or position correction of a cusp or a
+    /// marginal ridge (contact bulges do not lift the table).
+    pub fn new(fdi: Fdi, params: &CrownParams) -> Option<Self> {
+        let p = params.sanitised();
+        let plain_p = p.without_feature_adjustments();
+        let lifts = |a: &FeatureAdjust| {
+            a.height != 0.0 || a.mesial != 0.0 || a.buccal != 0.0 || a.sharpness != 1.0
+        };
+        if !p.cusps.iter().chain(&p.marginal_ridges).any(lifts) {
+            return None;
+        }
+        let corrected = tooth_spec_for(fdi, &p);
+        let plain = tooth_spec_for(fdi, &plain_p);
+        let dims = scaled_dims(fdi, &p);
+        let ctx = FieldCtx {
+            wear: p.wear,
+            cusp_factor: p.cusp_height,
+            groove: p.groove_depth,
+            sharp: p.sharpness,
+            mamelons: false,
+            rim: corrected.kappa,
+            ..FieldCtx::reference(
+                dims.md / 2.0,
+                dims.bl / 2.0,
+                dims.height,
+                (
+                    corrected.pole[0] * dims.md / 2.0,
+                    corrected.pole[1] * dims.bl / 2.0,
+                ),
+            )
+        };
+        // the template's vertical calibration (see `build_crown`)
+        let raw = build_once(
+            fdi,
+            &CrownParams {
+                groove_depth: 1.0,
+                sharpness: 1.0,
+                carabelli: false,
+                mamelons: false,
+                ..plain_p
+            },
+            0.0,
+            1.0,
+        );
+        let raw_top = raw
+            .positions
+            .iter()
+            .map(|q| q.z)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let scale = if raw_top > 1e-6 {
+            dims.height / raw_top
+        } else {
+            1.0
+        };
+        Some(Self {
+            corrected: corrected.field,
+            plain: plain.field,
+            ctx,
+            mirrored: matches!(fdi.quadrant(), 2 | 4),
+            scale,
+        })
+    }
+
+    /// Lift (mm, template frame) at the plan point `(x, y)` of the finished template (mirrored
+    /// for quadrants 2 and 4 like the template itself).
+    pub fn at(&self, x: f64, y: f64) -> f64 {
+        let x = if self.mirrored { -x } else { x };
+        self.scale * (self.corrected.height(x, y, &self.ctx) - self.plain.height(x, y, &self.ctx))
+    }
+}
+
 /// Bulges the mesial (`contact_bulge[0]`) and distal proximal wall outward (radially from the crown
 /// axis; a negative value flattens it mesiodistally) around the contact landmarks: a Gaussian of 0.4 of the smaller of the mesiodistal width
 /// and the height (wide enough that a thin incisor wall does not fold), fading to

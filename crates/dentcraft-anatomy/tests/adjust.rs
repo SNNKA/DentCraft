@@ -237,3 +237,29 @@ fn adjustments_are_sanitised() {
     assert_eq!(s.contact_bulge, [0.8, 0.0]);
     assert!(!CrownParams::default().has_feature_adjustments());
 }
+
+#[test]
+fn feature_lift_measures_the_raise() {
+    use dentcraft_anatomy::FeatureLift;
+    assert!(FeatureLift::new(fdi(36), &CrownParams::default()).is_none());
+    for code in [36, 16, 26, 45] {
+        let base = crown(fdi(code), &CrownParams::default());
+        let mut p = CrownParams::default();
+        p.cusps[0].height = 0.6;
+        let t = crown(fdi(code), &p);
+        let lift = FeatureLift::new(fdi(code), &p).unwrap();
+        let tip = t.mesh.positions[t.landmarks.cusps[0].vertex as usize];
+        let real = tip.z - tip_z(&base, 0);
+        let l = lift.at(tip.x, tip.y);
+        assert!(
+            (l - real).abs() < 0.15,
+            "{code}: lift {l:.3} vs rise {real:.3}"
+        );
+        // far from the cusp (its opposite corner of the table) nothing is lifted
+        let far = t.mesh.positions[t.landmarks.cusps.last().unwrap().vertex as usize];
+        assert!(
+            lift.at(far.x, far.y).abs() < 0.05,
+            "{code}: lift at another cusp"
+        );
+    }
+}

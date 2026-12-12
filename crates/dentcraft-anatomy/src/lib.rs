@@ -75,6 +75,7 @@ mod user_library;
 use dentcraft_case::Fdi;
 use dentcraft_mesh::TriMesh;
 
+pub use library::FeatureLift;
 pub use setup::{SetupTooth, split_setup, write_library};
 pub use user_library::{
     LibraryError, MANIFEST, RadialRepair, ToothLibrary, radial_pole, radially_failing,
