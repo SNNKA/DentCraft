@@ -12,10 +12,10 @@
 use crate::dimensions::dimensions;
 use crate::shape::{
     AnteriorField, BlobSpec, BuiltSurface, CuspSpec, DepressionSpec, Field, FieldCtx, GrooveSpec,
-    OutlineParams, PosteriorField, RidgeSpec, SurfaceRequest, SurfaceTuning, TAU, TubercleSpec,
-    build_surface,
+    OCCLUSAL_SPREAD, OutlineParams, PosteriorField, RidgeSpec, SurfaceRequest, SurfaceTuning, TAU,
+    TubercleSpec, build_surface, marginal_ridge_indices,
 };
-use crate::{CrownLandmarks, CrownParams, CrownTemplate, CuspLandmark};
+use crate::{CrownLandmarks, CrownParams, CrownTemplate, CuspLandmark, FeatureAdjust};
 use dentcraft_case::Fdi;
 use glam::DVec3;
 
@@ -692,7 +692,118 @@ pub(crate) fn tooth_spec_for(fdi: Fdi, p: &CrownParams) -> ToothSpec {
             ],
         );
     }
+    if p.has_feature_adjustments() {
+        adjust_features(fdi, p, &mut spec);
+    }
     spec
+}
+
+/// Per-feature corrections ([`FeatureAdjust`]) applied to the designed cusps and marginal ridges
+/// of a posterior table: heights in crown-height fractions (the relief factors then scale them
+/// like the rest of the relief), shifts in half-width fractions of the spread-corrected frame (so
+/// a shift is millimetres on the finished table), sharpness on the cone slope / ridge crest
+/// width. Anterior teeth take only the contact bulges.
+fn adjust_features(fdi: Fdi, p: &CrownParams, spec: &mut ToothSpec) {
+    let dims = scaled_dims(fdi, p);
+    let (half_md, half_bl) = (dims.md / 2.0, dims.bl / 2.0);
+    let dz = |a: &FeatureAdjust| a.height / dims.height;
+    let dx = |a: &FeatureAdjust| a.mesial / half_md;
+    let dy = |a: &FeatureAdjust| a.buccal / (OCCLUSAL_SPREAD * half_bl);
+    // Anterior teeth: no designed cusp list, and their lingual ridges blend into the incisal crest.
+    let Field::Posterior(f) = &mut spec.field else {
+        return;
+    };
+    for (c, a) in f.cusps.iter_mut().zip(&p.cusps) {
+        if a.is_default() {
+            continue;
+        }
+        c.z_frac += dz(a);
+        c.fx += dx(a);
+        c.fy += dy(a);
+        c.slope *= a.sharpness;
+    }
+    let ridges = &mut f.ridges;
+    for (side, i) in marginal_ridge_indices(ridges).into_iter().enumerate() {
+        let (Some(i), a) = (i, &p.marginal_ridges[side]) else {
+            continue;
+        };
+        if a.is_default() {
+            continue;
+        }
+        let r = &mut ridges[i];
+        r.za += dz(a);
+        r.zb += dz(a);
+        r.a[0] += dx(a);
+        r.b[0] += dx(a);
+        r.a[1] += dy(a);
+        r.b[1] += dy(a);
+        r.sigma /= a.sharpness;
+    }
+}
+
+/// Bulges the mesial (`contact_bulge[0]`) and distal proximal wall outward (radially from the crown
+/// axis; a negative value flattens it mesiodistally) around the contact landmarks: a Gaussian of 0.4 of the smaller of the mesiodistal width
+/// and the height (wide enough that a thin incisor wall does not fold), fading to
+/// nothing over 1.5 mm above the highest cervical vertex of that side (the cervical line stays)
+/// and towards the middle of the crown. At most 6 % of the mesiodistal width.
+fn bulge_contacts(
+    positions: &mut [DVec3],
+    cervical: &[u32],
+    landmarks: &CrownLandmarks,
+    bulge: [f64; 2],
+    dims: &ScaledDims,
+) {
+    let sigma = 0.4 * dims.md.min(dims.height);
+    let mut locked = vec![false; positions.len()];
+    for &v in cervical {
+        locked[v as usize] = true;
+    }
+    // A small tooth takes a proportionally small bulge (a lower incisor folds its thin proximal
+    // wall past about 6 % of its width).
+    let limit = (0.06 * dims.md).min(crate::MAX_CONTACT_BULGE);
+    for (side, &b) in bulge.iter().enumerate() {
+        if b == 0.0 {
+            continue;
+        }
+        let b = b.clamp(-limit, limit);
+        let sign = if side == 0 { 1.0 } else { -1.0 };
+        let contact = if side == 0 {
+            landmarks.mesial_contact
+        } else {
+            landmarks.distal_contact
+        };
+        let c = positions[contact as usize];
+        let floor = cervical
+            .iter()
+            .map(|&v| positions[v as usize])
+            .filter(|q| q.x * sign > 0.0)
+            .map(|q| q.z)
+            .fold(f64::NEG_INFINITY, f64::max);
+        for (i, q) in positions.iter_mut().enumerate() {
+            if locked[i] || q.x * sign <= 0.0 {
+                continue;
+            }
+            // fades in from the middle of the crown (no step at x = 0) and out at the cervix
+            let smooth = |t: f64| {
+                let t = t.clamp(0.0, 1.0);
+                t * t * (3.0 - 2.0 * t)
+            };
+            let fade = smooth((q.z - floor) / 1.5) * smooth(q.x * sign / (0.25 * dims.md));
+            let w = (-(*q - c).length_squared() / (sigma * sigma)).exp() * fade;
+            // A bulge goes out radially (in plan, from the crown axis): a star-shaped crown stays
+            // star-shaped, which a mesiodistal shear breaks on the thin edges of incisors. A
+            // flattening goes straight back mesiodistally: radially inward it would pinch the
+            // labial and lingual faces of a thin incisal edge into each other.
+            let r = glam::DVec2::new(q.x, q.y);
+            match r.try_normalize() {
+                Some(dir) if b > 0.0 => {
+                    q.x += b * w * dir.x;
+                    q.y += b * w * dir.y;
+                }
+                _ => q.x += sign * b * w,
+            }
+        }
+    }
 }
 
 /// The cusp of Carabelli on the lingual surface of the mesiolingual cusp of an upper first
@@ -788,12 +899,14 @@ pub(crate) fn build_crown(fdi: Fdi, params: &CrownParams) -> CrownTemplate {
     // Calibration: the reference build (wear 0, cusp factor 1, the default relief and no
     // tubercle) must measure exactly the textbook crown length, so its sampling shortfall fixes
     // a vertical scale that is applied to every build of this tooth, worn or not.
+    // Per-feature corrections stay out of the reference too: raising the highest cusp must raise
+    // the crown, not be calibrated away.
     let reference_params = CrownParams {
         groove_depth: 1.0,
         sharpness: 1.0,
         carabelli: false,
         mamelons: false,
-        ..p
+        ..p.without_feature_adjustments()
     };
     let reference = build_once(fdi, &reference_params, 0.0, 1.0);
     let z_ref = reference
@@ -850,6 +963,15 @@ pub(crate) fn build_crown(fdi: Fdi, params: &CrownParams) -> CrownTemplate {
         // Flooding can leave a steep step where a plateau meets the rim: round it again
         // (smoothing towards the neighbours' mean never raises a new summit).
         relax_creases(&mut positions, &triangles, &cervical);
+    }
+    if p.contact_bulge.iter().any(|&b| b != 0.0) {
+        bulge_contacts(
+            &mut positions,
+            &cervical,
+            &landmarks,
+            p.contact_bulge,
+            &dims,
+        );
     }
 
     // Quadrants 2 and 4: in the mouth +X = facial x occlusal points distally, so the
@@ -1248,6 +1370,21 @@ fn cusp_landmark(positions: &[DVec3], tx: f64, ty: f64, name: &str) -> CuspLandm
     }
 }
 
+/// The top of the surface over the plan point `(x, y)`: the highest vertex within 0.6 mm in plan
+/// (the nearest one when none is that close). Unlike a cusp tip, a ridge crest has higher ground
+/// around it (the cusps it joins), so the search stays tight.
+fn crest_vertex(positions: &[DVec3], x: f64, y: f64) -> u32 {
+    let d2 = |q: &DVec3| (q.x - x) * (q.x - x) + (q.y - y) * (q.y - y);
+    let near = (0..positions.len())
+        .filter(|&i| d2(&positions[i]) < 0.36)
+        .max_by(|&a, &b| positions[a].z.total_cmp(&positions[b].z));
+    near.unwrap_or_else(|| {
+        (0..positions.len())
+            .min_by(|&a, &b| d2(&positions[a]).total_cmp(&d2(&positions[b])))
+            .unwrap_or(0)
+    }) as u32
+}
+
 fn find_landmarks(
     positions: &[DVec3],
     field: &Field,
@@ -1283,8 +1420,13 @@ fn find_landmarks(
         )
     };
 
+    let marginal_ridges = field
+        .marginal_ridge_mids(ctx)
+        .map(|m| m.map(|(x, y)| crest_vertex(positions, x, y)));
+
     CrownLandmarks {
         cusps,
+        marginal_ridges,
         mesial_contact,
         distal_contact,
         facial_contour,

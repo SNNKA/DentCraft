@@ -116,6 +116,9 @@ pub struct CrownLandmarks {
     pub incisal_mesial: Option<u32>,
     /// Distal incisal angle (anteriors only): vertex maximising `-m x + z`.
     pub incisal_distal: Option<u32>,
+    /// Crest of the mesial and the distal marginal ridge (index 0 mesial, 1 distal): the highest
+    /// vertex near the designed middle of the ridge. `None` where the template has no such ridge.
+    pub marginal_ridges: [Option<u32>; 2],
 }
 
 /// One named cusp tip.
@@ -126,6 +129,62 @@ pub struct CuspLandmark {
     /// Vertex of the template mesh at the cusp tip.
     pub vertex: u32,
 }
+
+/// Most cusps a template has (lower first molars: five).
+pub const MAX_CUSPS: usize = 5;
+
+/// A local correction of one occlusal feature (a cusp tip or a marginal ridge) of the parametric
+/// library, on top of the global relief factors (which still scale it: a cusp raised 0.5 mm
+/// rises 0.5 mm times the cusp height factor and the wear).
+///
+/// Lengths are millimetres in the tooth's own frame: `mesial` along the mesiodistal axis
+/// (+ mesially), `buccal` across it (+ buccally / labially), `height` along the crown axis. The
+/// default (zeros, sharpness 1) leaves the template bit for bit unchanged.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FeatureAdjust {
+    pub height: f64,
+    pub mesial: f64,
+    pub buccal: f64,
+    /// Steepness of the cusp slopes (narrowness of a ridge crest): 1 the textbook, 0.5-2.
+    pub sharpness: f64,
+}
+
+impl Default for FeatureAdjust {
+    fn default() -> Self {
+        Self {
+            height: 0.0,
+            mesial: 0.0,
+            buccal: 0.0,
+            sharpness: 1.0,
+        }
+    }
+}
+
+impl FeatureAdjust {
+    /// Largest height change (mm).
+    pub const MAX_HEIGHT: f64 = 2.0;
+    /// Largest shift in the occlusal plane (mm, each axis).
+    pub const MAX_SHIFT: f64 = 1.5;
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn sanitised(&self) -> Self {
+        fn clamp(v: f64, lo: f64, hi: f64, or: f64) -> f64 {
+            if v.is_finite() { v.clamp(lo, hi) } else { or }
+        }
+        Self {
+            height: clamp(self.height, -Self::MAX_HEIGHT, Self::MAX_HEIGHT, 0.0),
+            mesial: clamp(self.mesial, -Self::MAX_SHIFT, Self::MAX_SHIFT, 0.0),
+            buccal: clamp(self.buccal, -Self::MAX_SHIFT, Self::MAX_SHIFT, 0.0),
+            sharpness: clamp(self.sharpness, 0.5, 2.0, 1.0),
+        }
+    }
+}
+
+/// Largest outward bulge (or flattening, negative) of a proximal wall at the contact area (mm).
+pub const MAX_CONTACT_BULGE: f64 = 0.8;
 
 /// Scaling factors around the textbook average tooth. See the crate docs for the sanitisation
 /// rules.
@@ -162,6 +221,15 @@ pub struct CrownParams {
     /// Facial marginal ridges (the mesial and distal line-angle ridges that frame the labial face
     /// of anteriors): 0 none (the textbook face), 1 pronounced, up to 2.
     pub labial_ridges: f64,
+    /// Per-cusp corrections, in the order of [`CrownLandmarks::cusps`] (the template's own
+    /// cusps, Carabelli's excluded); entries past the tooth's cusp count are ignored.
+    pub cusps: [FeatureAdjust; MAX_CUSPS],
+    /// Corrections of the mesial (0) and distal (1) marginal ridges.
+    pub marginal_ridges: [FeatureAdjust; 2],
+    /// Outward bulge (mm, negative flattens) of the mesial (0) and distal (1) proximal wall at
+    /// the contact area, fading over about a third of the crown: a stronger or weaker contact.
+    /// Built at most 6 % of the tooth's mesiodistal width (a lower incisor about 0.3 mm).
+    pub contact_bulge: [f64; 2],
 }
 
 impl Default for CrownParams {
@@ -179,6 +247,9 @@ impl Default for CrownParams {
             lower_second_premolar_three_cusps: true,
             labial_convexity: 1.0,
             labial_ridges: 0.0,
+            cusps: [FeatureAdjust::default(); MAX_CUSPS],
+            marginal_ridges: [FeatureAdjust::default(); 2],
+            contact_bulge: [0.0; 2],
         }
     }
 }
@@ -207,6 +278,32 @@ impl CrownParams {
             } else {
                 0.0
             },
+            cusps: self.cusps.map(|c| c.sanitised()),
+            marginal_ridges: self.marginal_ridges.map(|c| c.sanitised()),
+            contact_bulge: self.contact_bulge.map(|b| {
+                if b.is_finite() {
+                    b.clamp(-MAX_CONTACT_BULGE, MAX_CONTACT_BULGE)
+                } else {
+                    0.0
+                }
+            }),
+            ..*self
+        }
+    }
+
+    /// Whether any per-feature correction (cusp, marginal ridge, contact bulge) is set.
+    pub fn has_feature_adjustments(&self) -> bool {
+        self.cusps.iter().any(|c| !c.is_default())
+            || self.marginal_ridges.iter().any(|c| !c.is_default())
+            || self.contact_bulge.iter().any(|&b| b != 0.0)
+    }
+
+    /// The same parameters without per-feature corrections.
+    pub fn without_feature_adjustments(&self) -> Self {
+        Self {
+            cusps: [FeatureAdjust::default(); MAX_CUSPS],
+            marginal_ridges: [FeatureAdjust::default(); 2],
+            contact_bulge: [0.0; 2],
             ..*self
         }
     }

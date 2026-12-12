@@ -344,6 +344,44 @@ pub(crate) enum Field {
     Anterior(AnteriorField),
 }
 
+/// Index of the mesial (0) and distal (1) marginal ridge among `ridges`: a short ridge running
+/// buccolingually along one proximal border (both ends on the same side, a third of the half width
+/// or more from the centre), the outermost when there are several. The oblique ridge crosses the
+/// centre and is never one.
+pub(crate) fn marginal_ridge_indices(ridges: &[RidgeSpec]) -> [Option<usize>; 2] {
+    let mut found = [None::<(usize, f64)>; 2];
+    for (i, r) in ridges.iter().enumerate() {
+        let mid = 0.5 * (r.a[0] + r.b[0]);
+        if r.a[0] * r.b[0] <= 0.0 || mid.abs() < 0.3 || (r.a[0] - r.b[0]).abs() > 0.35 {
+            continue;
+        }
+        let side = usize::from(mid < 0.0);
+        if found[side].is_none_or(|(_, m)| mid.abs() > m) {
+            found[side] = Some((i, mid.abs()));
+        }
+    }
+    found.map(|f| f.map(|(i, _)| i))
+}
+
+impl Field {
+    /// Plan position (mm, the tooth frame) of the middle of the mesial (0) and distal (1)
+    /// marginal ridge crests of a posterior table. Anterior lingual ridges blend into the incisal
+    /// crest and carry no handle of their own: `None`.
+    pub(crate) fn marginal_ridge_mids(&self, ctx: &FieldCtx) -> [Option<(f64, f64)>; 2] {
+        let Field::Posterior(f) = self else {
+            return [None; 2];
+        };
+        marginal_ridge_indices(&f.ridges).map(|i| {
+            i.map(|i| {
+                let r = &f.ridges[i];
+                let x = 0.5 * (r.a[0] + r.b[0]) * ctx.half_md;
+                let y = 0.5 * (r.a[1] + r.b[1]) * ctx.half_bl;
+                (x, ctx.pole.1 + (y - ctx.pole.1) * OCCLUSAL_SPREAD)
+            })
+        })
+    }
+}
+
 const LSE_K: f64 = 4.5;
 /// Groove width as a fraction of the spec `sigma` at sharpness 1 (the V's decay length).
 const GROOVE_WIDTH: f64 = 0.55;
@@ -365,7 +403,7 @@ const CONE_EXP: f64 = 1.6;
 /// Buccolingual spread of the whole posterior occlusal pattern about the pole: the specs place
 /// cusp tips at about 45 % of the half width, which leaves an occlusal table far narrower than
 /// the 55-65 % of the buccolingual diameter that young teeth show.
-const OCCLUSAL_SPREAD: f64 = 1.28;
+pub(crate) const OCCLUSAL_SPREAD: f64 = 1.28;
 /// Millimetres a cusp cone drops at its base radius per unit of its spec `slope`: young cusp
 /// tips stand 1.5-2.5 mm above the central fossa.
 const CUSP_DROP: f64 = 3.6;

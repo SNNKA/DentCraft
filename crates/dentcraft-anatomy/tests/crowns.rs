@@ -595,6 +595,37 @@ fn summits(mesh: &TriMesh, floor: f64, min_prominence: f64) -> Vec<(u32, f64)> {
     out
 }
 
+/// Per-feature corrections near their limits (W37): the first cusp raised and moved, the second
+/// lowered and blunted, both marginal ridges moved, both contacts bulged.
+fn adjusted() -> CrownParams {
+    use dentcraft_anatomy::FeatureAdjust;
+    let mut p = CrownParams::default();
+    p.cusps[0] = FeatureAdjust {
+        height: 1.0,
+        mesial: 0.5,
+        buccal: 0.4,
+        sharpness: 1.5,
+    };
+    p.cusps[1] = FeatureAdjust {
+        height: -0.8,
+        sharpness: 0.6,
+        ..FeatureAdjust::default()
+    };
+    p.marginal_ridges = [
+        FeatureAdjust {
+            height: 0.6,
+            mesial: -0.3,
+            ..FeatureAdjust::default()
+        },
+        FeatureAdjust {
+            height: -0.4,
+            ..FeatureAdjust::default()
+        },
+    ];
+    p.contact_bulge = [0.5, -0.3];
+    p
+}
+
 /// Relief settings the tests sweep: the textbook default, worn, sharp and deep, soft and
 /// grooveless, low cusps.
 fn relief_variants() -> Vec<(&'static str, CrownParams)> {
@@ -625,6 +656,7 @@ fn relief_variants() -> Vec<(&'static str, CrownParams)> {
                 ..p()
             },
         ),
+        ("adjusted", adjusted()),
     ]
 }
 
@@ -653,7 +685,7 @@ fn expected_cusps(code: u8, p: &CrownParams) -> Option<usize> {
 fn occlusal_summits_are_the_cusps() {
     let mut cases: Vec<(u8, &str, CrownParams)> = Vec::new();
     for (code, _, _, _) in TABLE {
-        for (name, p) in relief_variants() {
+        for (name, p) in relief_variants().into_iter().filter(|v| v.0 != "adjusted") {
             cases.push((code, name, p));
         }
     }
@@ -920,7 +952,8 @@ fn every_relief_setting_keeps_a_sound_open_crown() {
 #[test]
 fn mesh_dimensions_match_wheeler_within_three_tenths_of_a_millimetre() {
     for (code, length, md, bl) in TABLE {
-        for (name, p) in relief_variants() {
+        // per-feature corrections change the dimensions and the summits on purpose
+        for (name, p) in relief_variants().into_iter().filter(|v| v.0 != "adjusted") {
             let t = crown(Fdi::new(code).unwrap(), &p);
             let (width, depth, height, _, _) = extents(&t.mesh);
             assert!(
