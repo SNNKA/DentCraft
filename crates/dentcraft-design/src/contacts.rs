@@ -765,6 +765,9 @@ pub fn adapt_to_neighbours(
     })
 }
 
+/// Step (mm) of the bulge march in [`contact_band`].
+const MARCH_STEP: f64 = 0.1;
+
 /// Candidate pole depths (mm below the margin centroid, along the axis), shallowest first.
 fn pole_depths() -> impl Iterator<Item = f64> {
     (0..=24).map(|k| 0.25 * f64::from(k))
@@ -1052,29 +1055,43 @@ pub fn contact_band(
                 }
                 gap(&outer.positions, &moved)
             };
-            // Bisection on the bulge: the residual falls as the band grows.
-            let (mut lo, mut hi) = (0.0, band.max_bulge);
+            // March the bulge up in 0.1 mm steps to the first step that
+            // reaches the target or fails a certificate, then bisect that
+            // step. A plain bisection over the whole range can land on an
+            // invalid trial early and never grow the band at all.
             let mut best = (0.0, measured);
-            let mut amount = (measured - band.target).clamp(0.0, band.max_bulge);
-            for _ in 0..30 {
+            let (mut lo, mut hi) = (0.0, None);
+            while lo < band.max_bulge {
+                let amount = (lo + MARCH_STEP).min(band.max_bulge);
                 match trial(amount, &mut outer) {
-                    Some(d) if d >= band.target => {
+                    Some(d) if d > band.target + 0.005 => {
+                        best = (amount, d);
                         lo = amount;
-                        best = (amount, d);
-                        if d - band.target <= 0.005 {
-                            break;
-                        }
                     }
-                    Some(d) if d >= band.target - 0.005 => {
-                        best = (amount, d);
+                    _ => {
+                        hi = Some(amount);
                         break;
                     }
-                    _ => hi = amount,
                 }
-                if hi - lo < 1e-4 {
-                    break;
+            }
+            if let Some(mut hi) = hi {
+                for _ in 0..20 {
+                    let amount = 0.5 * (lo + hi);
+                    match trial(amount, &mut outer) {
+                        Some(d) if d > band.target + 0.005 => {
+                            best = (amount, d);
+                            lo = amount;
+                        }
+                        Some(d) if d >= band.target - 0.005 => {
+                            best = (amount, d);
+                            break;
+                        }
+                        _ => hi = amount,
+                    }
+                    if hi - lo < 1e-4 {
+                        break;
+                    }
                 }
-                amount = 0.5 * (lo + hi);
             }
             for (v, p) in outer.positions.iter_mut().enumerate() {
                 *p = base[v] + rays[v] * (best.0 * weights[v]);
