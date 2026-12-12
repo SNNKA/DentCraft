@@ -738,6 +738,36 @@ pub(crate) struct SurfaceRequest<'a> {
     pub groove: f64,
     pub sharp: f64,
     pub mamelons: bool,
+    /// Facial face convexity factor (1 = textbook) and facial marginal ridges (0 = none).
+    pub labial_convexity: f64,
+    pub labial_ridges: f64,
+}
+
+/// Bulge of the facial face at the textbook convexity (mm): `labial_convexity` k moves the
+/// middle of the facial shoulder out by `(k - 1)` times this.
+const LABIAL_BULGE: f64 = 0.45;
+/// Height of the facial marginal ridges at `labial_ridges` 1 (mm), their angle from mid-facial
+/// and their angular half-width (rad).
+const LABIAL_RIDGE: f64 = 0.12;
+const LABIAL_RIDGE_ANGLE: f64 = 0.82;
+const LABIAL_RIDGE_SIGMA: f64 = 0.17;
+
+/// Radial offset of the facial shoulder at angle `theta` and shoulder parameter `lambda` (0 at
+/// the height of contour, 1 at the rim): convexity and the facial marginal ridges. Zero at both
+/// ends of the shoulder, so the height of contour and the table rim are untouched.
+fn labial_offset(theta: f64, lambda: f64, convexity: f64, ridges: f64) -> f64 {
+    if convexity == 1.0 && ridges == 0.0 {
+        return 0.0;
+    }
+    let facial = theta.sin().max(0.0).powi(2);
+    let profile = (std::f64::consts::PI * lambda).sin();
+    let mut r = (convexity - 1.0) * LABIAL_BULGE * facial * profile;
+    for side in [-1.0, 1.0] {
+        let d = wrap_angle(theta - std::f64::consts::FRAC_PI_2 - side * LABIAL_RIDGE_ANGLE)
+            / LABIAL_RIDGE_SIGMA;
+        r += ridges * LABIAL_RIDGE * (-d * d).exp() * profile.powf(0.7);
+    }
+    r
 }
 
 /// A built surface: positions, triangles, the cervical loop, the pole vertex, and the row
@@ -922,7 +952,9 @@ pub(crate) fn build_surface(req: &SurfaceRequest) -> BuiltSurface {
         let mut shoulder = Vec::with_capacity(SHOULDER_SAMPLES);
         for k in 0..SHOULDER_SAMPLES {
             let lambda = k as f64 / (SHOULDER_SAMPLES - 1) as f64;
-            let r = ro + lambda * (rr - ro);
+            let r = ro
+                + lambda * (rr - ro)
+                + labial_offset(thetas[i], lambda, req.labial_convexity, req.labial_ridges);
             let phi = (1.0 - (1.0 - lambda).powf(a_sh)).powf(1.0 / b_sh);
             let mut z = z_hoc[i] + phi * (d_rim[i] - z_hoc[i]);
             // Tangent matching with the table at the rim, plus wall depressions.

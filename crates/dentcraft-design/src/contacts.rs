@@ -784,6 +784,15 @@ pub struct ContactBand {
     pub fade: f64,
     /// Largest displacement of any vertex.
     pub max_bulge: f64,
+    /// Emergence profile limit: within `emergence_height` mm above the
+    /// cervical loop a vertex moves out at most `slope · h` (mm per mm of
+    /// height `h`); above it the cap keeps rising at 1 mm per mm, so the
+    /// profile stays continuous. `None` — no limit (only `max_bulge`). On a
+    /// low preparation the band would otherwise bulge out right above the
+    /// margin (overcontour).
+    pub max_emergence_slope: Option<f64>,
+    /// Height above the cervical loop governed by `max_emergence_slope` (mm).
+    pub emergence_height: f64,
 }
 
 impl Default for ContactBand {
@@ -793,6 +802,8 @@ impl Default for ContactBand {
             width: 3.0,
             fade: 2.5,
             max_bulge: 1.5,
+            max_emergence_slope: None,
+            emergence_height: 1.0,
         }
     }
 }
@@ -805,6 +816,10 @@ pub struct ContactBandReport {
     /// Displacement of the mesial and distal contact points (0 when untouched).
     pub mesial_bulge: f64,
     pub distal_bulge: f64,
+    /// Whether the emergence limit held some vertex below `bulge · weight`
+    /// (the contact may then stay open: the report keeps the residual gap).
+    pub mesial_emergence_capped: bool,
+    pub distal_emergence_capped: bool,
 }
 
 /// Grow the cervical band of a `build_crown` assembly toward its neighbours.
@@ -837,12 +852,22 @@ pub fn contact_band(
     mesial: Option<&TriMesh>,
     distal: Option<&TriMesh>,
 ) -> Result<ContactBandReport, DesignError> {
-    if [band.target, band.width, band.fade, band.max_bulge]
-        .iter()
-        .any(|v| !v.is_finite())
+    if [
+        band.target,
+        band.width,
+        band.fade,
+        band.max_bulge,
+        band.emergence_height,
+    ]
+    .iter()
+    .any(|v| !v.is_finite())
         || band.width <= 0.0
         || band.fade <= 0.0
         || band.max_bulge < 0.0
+        || band.emergence_height < 0.0
+        || band
+            .max_emergence_slope
+            .is_some_and(|k| !k.is_finite() || k < 0.0)
     {
         return Err(DesignError::InvalidParameter("contact band controls"));
     }
@@ -978,6 +1003,7 @@ pub fn contact_band(
         let measured = gap(&base, &[]).unwrap_or(start);
         let mut residual = measured;
         let mut bulge = 0.0;
+        let mut capped = false;
         if measured > band.target + 0.005 {
             let seed_angle = polar.angle(base[seed]);
             let seed_radius = (base[seed] - polar.origin).reject_from(axis).length();
@@ -1044,9 +1070,23 @@ pub fn contact_band(
                 })
                 .collect();
             let moved: Vec<bool> = weights.iter().map(|&w| w > 0.0).collect();
+            // Emergence limit: the largest move of each vertex at its height.
+            // Any non-negative move along the pole ray keeps the radial
+            // certificate, so a per-vertex cap is as safe as the common amount.
+            let caps: Vec<f64> = heights
+                .iter()
+                .map(|&h| match band.max_emergence_slope {
+                    Some(k) => {
+                        let h = h.max(0.0);
+                        k * h.min(band.emergence_height) + (h - band.emergence_height).max(0.0)
+                    }
+                    None => f64::INFINITY,
+                })
+                .collect();
+            let shift = |amount: f64, v: usize| (amount * weights[v]).min(caps[v]);
             let mut trial = |amount: f64, outer: &mut TriMesh| -> Option<f64> {
                 for (v, p) in outer.positions.iter_mut().enumerate() {
-                    *p = base[v] + rays[v] * (amount * weights[v]);
+                    *p = base[v] + rays[v] * shift(amount, v);
                 }
                 if check_faces(outer, &radial_reference, polar).is_err()
                     || thickness.measure(outer).1 > 0.001
@@ -1094,16 +1134,19 @@ pub fn contact_band(
                 }
             }
             for (v, p) in outer.positions.iter_mut().enumerate() {
-                *p = base[v] + rays[v] * (best.0 * weights[v]);
+                *p = base[v] + rays[v] * shift(best.0, v);
             }
+            capped = (0..base.len()).any(|v| best.0 * weights[v] > caps[v] + 1e-9);
             (bulge, residual) = best;
         }
         if side == 0 {
             report.mesial_contact = Some(residual);
             report.mesial_bulge = bulge;
+            report.mesial_emergence_capped = capped;
         } else {
             report.distal_contact = Some(residual);
             report.distal_bulge = bulge;
+            report.distal_emergence_capped = capped;
         }
     }
     if !radial_ok(&outer, polar.origin - axis * 0.01) {

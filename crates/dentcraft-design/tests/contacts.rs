@@ -272,6 +272,92 @@ fn contact_band_closes_low_proximal_gaps() {
 }
 
 #[test]
+fn contact_band_limits_the_emergence_profile() {
+    let (die, inner, crown, params) = scene();
+    let before = crown.mesh.positions.clone();
+    let offset = inner.mesh.positions.len();
+    let outer = &before[offset..];
+    let right = outer.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
+    let left = outer.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+    let bottom = outer.iter().map(|p| p.z).fold(f64::INFINITY, f64::min);
+    let mesial = tooth(DVec3::new(right + 0.6 + 2.0, 0.0, bottom + 1.0), 16);
+    let distal = tooth(DVec3::new(left - 0.5 - 2.0, 0.0, bottom + 1.0), 16);
+    // the cervical loop of the synthetic preparation: its lowest point bounds every height from below
+    let loop_z = inner
+        .boundary
+        .iter()
+        .map(|&v| inner.mesh.positions[v as usize].z)
+        .fold(f64::INFINITY, f64::min);
+    let run = |slope: Option<f64>| {
+        let mut crown = crown.clone();
+        let band = ContactBand {
+            max_emergence_slope: slope,
+            ..ContactBand::default()
+        };
+        let report = contact_band(
+            &mut crown,
+            &inner,
+            &params,
+            &band,
+            Some(&mesial),
+            Some(&distal),
+        )
+        .unwrap();
+        (crown, report)
+    };
+    let (free, free_report) = run(None);
+    assert!(!free_report.mesial_emergence_capped && !free_report.distal_emergence_capped);
+    let slope = 0.25;
+    let (limited, report) = run(Some(slope));
+    eprintln!("emergence: free {free_report:?}, limited {report:?}");
+    assert!(
+        report.mesial_emergence_capped || report.distal_emergence_capped,
+        "{report:?}"
+    );
+    let move_at = |m: &Crown, h_max: f64| {
+        before[offset..]
+            .iter()
+            .zip(&m.mesh.positions[offset..])
+            .filter(|(a, _)| a.z - loop_z <= h_max)
+            .map(|(a, b)| a.distance(*b))
+            .fold(0.0, f64::max)
+    };
+    // without the limit the band bulges right above the margin; with it, never more than slope · h
+    // (h from the loop's lowest point, which only overestimates the local height and so the cap)
+    assert!(
+        move_at(&free, 1.0) > slope * 1.0 + 0.05,
+        "free bulge {}",
+        move_at(&free, 1.0)
+    );
+    for (a, b) in before[offset..]
+        .iter()
+        .zip(&limited.mesh.positions[offset..])
+    {
+        let h = (a.z - loop_z).max(0.0);
+        let cap = slope * h.min(1.0) + (h - 1.0).max(0.0);
+        assert!(
+            a.distance(*b) <= cap + 1e-9,
+            "moved {} at h {h}",
+            a.distance(*b)
+        );
+    }
+    // the residual gap is reported honestly and the crown stays valid
+    for (r, scan) in [
+        (report.mesial_contact, &mesial),
+        (report.distal_contact, &distal),
+    ] {
+        let r = r.unwrap();
+        let vertices: Vec<u32> = (offset as u32..limited.mesh.positions.len() as u32).collect();
+        let d = signed_distance_map(&limited.mesh, &vertices, scan, &Bvh::build(scan))
+            .into_iter()
+            .fold(f64::INFINITY, f64::min);
+        assert!(d >= r - 1e-9, "{report:?}");
+    }
+    assert_eq!(&before[..offset], &limited.mesh.positions[..offset]);
+    verification::verify(&limited, &inner, &die, &params);
+}
+
+#[test]
 fn growth_has_compact_support() {
     let (die, inner, mut crown, params) = scene();
     let before = crown.mesh.positions.clone();

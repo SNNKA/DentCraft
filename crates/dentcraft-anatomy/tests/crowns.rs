@@ -675,6 +675,25 @@ fn occlusal_summits_are_the_cusps() {
             ..p()
         },
     ));
+    for (code, name, conv, ridges) in [
+        (11, "labial flat", 0.5, 0.0),
+        (11, "labial full", 1.5, 2.0),
+        (22, "labial ridges", 1.0, 2.0),
+        (13, "labial full", 1.5, 2.0),
+        (31, "labial full", 1.5, 2.0),
+        (16, "labial full", 1.5, 2.0),
+    ] {
+        cases.push((
+            code,
+            name,
+            CrownParams {
+                labial_convexity: conv,
+                labial_ridges: ridges,
+                mamelons: code % 10 <= 2,
+                ..p()
+            },
+        ));
+    }
     cases.push((
         45,
         "two-cusp",
@@ -942,4 +961,65 @@ fn radial_folds(t: &dentcraft_anatomy::CrownTemplate) -> Vec<DVec3> {
             (t.mesh.triangle_cross(i).dot(g - origin) <= 0.0).then_some(g)
         })
         .collect()
+}
+
+/// Facial anatomy (veneers): convexity and the facial marginal ridges move only the facial
+/// shoulder, outwards for more, inwards for less; the cervical loop, the height of contour,
+/// the lingual side and the table stay where they were.
+#[test]
+fn labial_anatomy_moves_only_the_facial_face() {
+    for code in [11u8, 12, 13, 21, 31, 43] {
+        let fdi = Fdi::new(code).unwrap();
+        let base = crown(fdi, &CrownParams::default()).mesh;
+        let (b_md, b_bl, b_h, _, _) = extents(&base);
+        for (conv, ridges) in [(1.5, 0.0), (0.5, 0.0), (1.0, 2.0)] {
+            let p = CrownParams {
+                labial_convexity: conv,
+                labial_ridges: ridges,
+                ..CrownParams::default()
+            };
+            let m = crown(fdi, &p).mesh;
+            assert_eq!(m.positions.len(), base.positions.len(), "{code}: same grid");
+            let (md, bl, h, _, _) = extents(&m);
+            assert!(
+                (md - b_md).abs() < 0.05 && (h - b_h).abs() < 0.05,
+                "{code}: {md} {h}"
+            );
+            // the facial height of contour (the widest facial point) stays put
+            assert!(
+                (bl - b_bl).abs() < 0.05,
+                "{code} {conv} {ridges}: bl {bl} vs {b_bl}"
+            );
+            let mut largest = 0.0f64;
+            for (a, b) in base.positions.iter().zip(&m.positions) {
+                let d = *b - *a;
+                if d.length() < 1e-9 {
+                    continue;
+                }
+                assert!(a.y > -0.2, "{code}: a lingual vertex moved: {a:?}");
+                // (rows are resampled along each column, so a vertex may also slide along it)
+                let out = DVec3::new(a.x, a.y, 0.0).normalize().dot(d);
+                largest = largest.max(if conv < 1.0 { -out } else { out });
+            }
+            assert!(
+                largest > 0.08,
+                "{code} {conv} {ridges}: no visible change ({largest})"
+            );
+            // the face moves the requested way on balance: its volume grows or shrinks
+            let vol = |m: &TriMesh, cervical: &[u32]| {
+                closed_with_cervical_fan(&dentcraft_anatomy::CrownTemplate {
+                    mesh: m.clone(),
+                    cervical: cervical.to_vec(),
+                    landmarks: crown(fdi, &CrownParams::default()).landmarks,
+                })
+                .signed_volume()
+            };
+            let cervical = crown(fdi, &CrownParams::default()).cervical;
+            let (v0, v1) = (vol(&base, &cervical), vol(&m, &cervical));
+            assert!(
+                if conv < 1.0 { v1 < v0 } else { v1 > v0 },
+                "{code} {conv} {ridges}: volume {v0} → {v1}"
+            );
+        }
+    }
 }

@@ -51,6 +51,8 @@
 //! | `cusp_height` | 0.3 – 2.0 | 1.0 |
 //! | `groove_depth` | 0 – 2.5 | 1.0 |
 //! | `sharpness` | 0.5 – 2.0 | 1.0 |
+//! | `labial_convexity` | 0.5 – 1.5 | 1.0 |
+//! | `labial_ridges` | 0 – 2 | 0 |
 //!
 //! The switches `carabelli`, `mamelons` (default off) and `lower_second_premolar_three_cusps`
 //! (default on, Wheeler's most common form) pick anatomic variants.
@@ -153,6 +155,13 @@ pub struct CrownParams {
     /// Lower second premolars in the three-cusp (Y groove) form; `false` gives the two-cusp
     /// (H / U groove) form.
     pub lower_second_premolar_three_cusps: bool,
+    /// Convexity of the facial (labial) face between the height of contour and the incisal /
+    /// occlusal rim: 1 is the textbook face, below flattens it, above rounds it out (the facial
+    /// extents and the height of contour stay put).
+    pub labial_convexity: f64,
+    /// Facial marginal ridges (the mesial and distal line-angle ridges that frame the labial face
+    /// of anteriors): 0 none (the textbook face), 1 pronounced, up to 2.
+    pub labial_ridges: f64,
 }
 
 impl Default for CrownParams {
@@ -168,6 +177,8 @@ impl Default for CrownParams {
             carabelli: false,
             mamelons: false,
             lower_second_premolar_three_cusps: true,
+            labial_convexity: 1.0,
+            labial_ridges: 0.0,
         }
     }
 }
@@ -190,6 +201,12 @@ impl CrownParams {
             cusp_height: factor(self.cusp_height, 0.3, 2.0),
             groove_depth: factor(self.groove_depth, 0.0, 2.5),
             sharpness: factor(self.sharpness, 0.5, 2.0),
+            labial_convexity: factor(self.labial_convexity, 0.5, 1.5),
+            labial_ridges: if self.labial_ridges.is_finite() {
+                self.labial_ridges.clamp(0.0, 2.0)
+            } else {
+                0.0
+            },
             ..*self
         }
     }

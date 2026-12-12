@@ -773,6 +773,8 @@ fn build_once(fdi: Fdi, p: &CrownParams, wear: f64, cusp_factor: f64) -> BuiltSu
         groove: p.groove_depth,
         sharp: p.sharpness,
         mamelons: p.mamelons,
+        labial_convexity: p.labial_convexity,
+        labial_ridges: p.labial_ridges,
     };
     build_surface(&request)
 }
