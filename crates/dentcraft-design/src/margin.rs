@@ -8,6 +8,13 @@ use std::sync::Arc;
 #[path = "margin_smooth.rs"]
 mod smooth;
 
+#[path = "margin_crest.rs"]
+mod crest;
+
+#[cfg(test)]
+#[path = "margin_accuracy_tests.rs"]
+mod accuracy_tests;
+
 /// A radial ray from inside the stump that first meets the scan this far
 /// away has crossed a neighbouring tooth's body (see `wall_outline`).
 const FUSED_REACH_MM: f64 = 10.0;
@@ -879,14 +886,22 @@ impl MarginTracer {
     }
 
     /// The detected loop as a smooth surface curve: low-pass filtered in arc
-    /// length and projected back onto the scan, with its edge loop re-routed
+    /// length, settled on the crest of the finish line (`crest::settle`), filtered
+    /// again and projected back onto the scan, with its edge loop re-routed
     /// along the new curve by `follow`. `None` (keep the detected loop) when the
     /// smoothed curve cannot be followed or is no longer a valid proposal.
     fn smoothed(&self, margin: &Margin, seed: DVec3, axis: DVec3) -> Option<Margin> {
-        let points = smooth::low_pass_on_surface(&self.mesh, &self.bvh, &margin.points, axis)?;
-        let smoothed = self.follow(&points).ok()?;
-        validate_proposal(&smoothed, seed, axis).ok()?;
-        Some(smoothed)
+        let low_pass = |p: &[DVec3]| smooth::low_pass_on_surface(&self.mesh, &self.bvh, p, axis);
+        let valid = |points: &[DVec3]| {
+            let margin = self.follow(points).ok()?;
+            validate_proposal(&margin, seed, axis).ok()?;
+            Some(margin)
+        };
+        let points = low_pass(&margin.points)?;
+        crest::settle(&self.mesh, &self.bvh, &points)
+            .and_then(|crest| low_pass(&crest))
+            .and_then(|crest| valid(&crest))
+            .or_else(|| valid(&points))
     }
 
     fn sector_ridges(

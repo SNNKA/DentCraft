@@ -145,11 +145,23 @@ impl Bvh {
 
     /// The point of the mesh nearest to `p`.
     pub fn closest_point(&self, mesh: &TriMesh, p: DVec3) -> Option<ClosestPoint> {
+        self.closest_point_within(mesh, p, f64::INFINITY)
+    }
+
+    /// The point of the mesh nearest to `p` when it is nearer than `limit` (mm), exactly as
+    /// [`Self::closest_point`] finds it; `None` otherwise. A known upper bound on the distance
+    /// makes the search on a dense mesh much shorter.
+    pub fn closest_point_within(
+        &self,
+        mesh: &TriMesh,
+        p: DVec3,
+        limit: f64,
+    ) -> Option<ClosestPoint> {
         if self.nodes.is_empty() {
             return None;
         }
         let mut best: Option<(u32, DVec3)> = None;
-        let mut best_distance_squared = f64::INFINITY;
+        let mut best_distance_squared = limit * limit;
         let mut stack = vec![(0u32, 0.0)];
         while let Some((index, distance_squared)) = stack.pop() {
             if distance_squared > best_distance_squared {
@@ -450,6 +462,9 @@ mod tests {
         for i in 0..300 {
             let p = rng.vec(15.0);
             let actual = bvh.closest_point(&mesh, p).unwrap();
+            let within = |limit| bvh.closest_point_within(&mesh, p, limit);
+            assert_eq!(within(actual.distance * 1.001 + 1e-9), Some(actual));
+            assert_eq!(within(actual.distance * 0.999), None);
             let expected = brute_closest(&mesh, p);
             assert!((actual.distance - expected).abs() < 1e-9, "point {i}");
             assert!((actual.point.distance(p) - actual.distance).abs() < 1e-9);

@@ -66,10 +66,12 @@ pub struct AdaptReport {
     pub thickness_ok: bool,
 }
 
-/// A closed, consistently oriented mesh that can classify points as inside.
+/// A closed, consistently oriented surface that can classify points as inside:
+/// one mesh, or the fixed intaglio of a crown and the rest of its faces. A dense
+/// intaglio holds nearly all faces of a crown, so its tree is built once and only
+/// the few moving faces are indexed again for every trial shape.
 struct Solid<'a> {
-    mesh: &'a TriMesh,
-    bvh: Bvh,
+    parts: Vec<(&'a TriMesh, std::borrow::Cow<'a, Bvh>)>,
     lo: DVec3,
     hi: DVec3,
 }
@@ -81,11 +83,33 @@ impl<'a> Solid<'a> {
         }
         let bounds = mesh.bounds()?;
         Some(Self {
-            mesh,
-            bvh: Bvh::build(mesh),
+            parts: vec![(mesh, std::borrow::Cow::Owned(Bvh::build(mesh)))],
             lo: bounds.min,
             hi: bounds.max,
         })
+    }
+
+    /// The crown made of `inner` (with its tree) and `shell`, its remaining
+    /// faces. The caller has checked that the assembly is closed and
+    /// consistently oriented; moving vertices changes neither.
+    fn assembled(inner: &'a TriMesh, inner_bvh: &'a Bvh, shell: &'a TriMesh) -> Option<Self> {
+        let (a, b) = (inner.bounds()?, shell.bounds()?);
+        Some(Self {
+            parts: vec![
+                (inner, std::borrow::Cow::Borrowed(inner_bvh)),
+                (shell, std::borrow::Cow::Owned(Bvh::build(shell))),
+            ],
+            lo: a.min.min(b.min),
+            hi: a.max.max(b.max),
+        })
+    }
+
+    /// Distance from `p` to the surface.
+    fn depth(&self, p: DVec3) -> Option<f64> {
+        self.parts
+            .iter()
+            .filter_map(|(mesh, bvh)| bvh.closest_point(mesh, p).map(|c| c.distance))
+            .min_by(f64::total_cmp)
     }
 
     /// Whether `q`, the scan point closest to a crown point `depth` away, is a
@@ -95,11 +119,7 @@ impl<'a> Solid<'a> {
     /// point across the crown whose projection lands in a small overlap does
     /// not, as that overlap is only shallowly inside.
     fn holds(&self, q: DVec3, depth: f64) -> bool {
-        self.contains(q)
-            && self
-                .bvh
-                .closest_point(self.mesh, q)
-                .is_some_and(|c| c.distance >= 0.25 * depth)
+        self.contains(q) && self.depth(q).is_some_and(|d| d >= 0.25 * depth)
     }
 
     /// Majority vote of crossing parity along three skew rays.
@@ -115,20 +135,49 @@ impl<'a> Solid<'a> {
         DIRECTIONS
             .iter()
             .filter(|&&dir| {
-                let mut from = p;
                 let mut crossings = 0;
-                while let Some(hit) = self.bvh.raycast(self.mesh, from, dir) {
-                    crossings += 1;
-                    from = hit.point + dir * 1e-7;
-                    if crossings > 1000 {
-                        break;
+                for (mesh, bvh) in &self.parts {
+                    let mut from = p;
+                    let mut own = 0;
+                    while let Some(hit) = bvh.raycast(mesh, from, dir) {
+                        own += 1;
+                        from = hit.point + dir * 1e-7;
+                        if own > 1000 {
+                            break;
+                        }
                     }
+                    crossings += own;
                 }
                 crossings % 2 == 1
             })
             .count()
             >= 2
     }
+}
+
+/// The faces of `crown` after those of its intaglio (`inner_faces`, on the first
+/// `offset` vertices), on their own vertices: the outer cap's in order, then the
+/// margin's, which the closing faces use.
+fn shell_of(crown: &TriMesh, offset: usize, inner_faces: usize) -> TriMesh {
+    let cap = crown.positions.len() - offset;
+    let mut positions = crown.positions[offset..].to_vec();
+    let mut margin = std::collections::HashMap::new();
+    let triangles = crown.triangles[inner_faces..]
+        .iter()
+        .map(|t| {
+            t.map(|v| {
+                if v as usize >= offset {
+                    return v - offset as u32;
+                }
+                *margin.entry(v).or_insert_with(|| {
+                    positions.push(crown.positions[v as usize]);
+                    (positions.len() - 1) as u32
+                })
+            })
+        })
+        .collect();
+    debug_assert!(positions.len() >= cap);
+    TriMesh::new(positions, triangles)
 }
 
 /// Signed distance and its gradient. See the module documentation for the sign.
@@ -308,7 +357,7 @@ fn spread(values: &mut [f64], original: &TriMesh, locked: &[bool], radius: f64) 
 }
 struct Thickness<'a> {
     inner: &'a InnerSurface,
-    bvh: Bvh,
+    bvh: &'a Bvh,
     margin: Vec<DVec3>,
     axis: DVec3,
     params: &'a CrownParams,
@@ -319,18 +368,60 @@ struct Thickness<'a> {
 struct ThicknessFace {
     positions: [DVec3; 3],
     normals: [DVec3; 3],
-    result: (f64, f64),
+    result: FaceThickness,
+}
+
+#[derive(Clone, Copy)]
+struct FaceThickness {
+    /// Smallest clearance over the measured samples.
+    minimum: f64,
+    /// Largest shortfall against the required thickness, never below 0.
+    deficit: f64,
+    /// Lower bound on the clearance of the samples left unmeasured because it
+    /// meets any thickness they may require.
+    skipped: f64,
+}
+
+impl FaceThickness {
+    const NONE: Self = Self {
+        minimum: f64::INFINITY,
+        deficit: 0.0,
+        skipped: f64::INFINITY,
+    };
+
+    fn merge(self, other: Self) -> Self {
+        Self {
+            minimum: self.minimum.min(other.minimum),
+            deficit: self.deficit.max(other.deficit),
+            skipped: self.skipped.min(other.skipped),
+        }
+    }
 }
 
 impl Thickness<'_> {
-    // Identical quadrature and normal interpolation to the crown builder.
+    /// Smallest clearance and largest shortfall. Identical quadrature and
+    /// normal interpolation to the crown builder.
     fn measure(&mut self, outer: &TriMesh) -> (f64, f64) {
+        let quick = self.pass(outer, true);
+        if quick.minimum <= quick.skipped {
+            return (quick.minimum, quick.deficit);
+        }
+        // The thinnest spot may be among the samples left out.
+        self.cache.clear();
+        let full = self.pass(outer, false);
+        self.cache.clear();
+        (full.minimum, full.deficit)
+    }
+
+    fn pass(&mut self, outer: &TriMesh, skip: bool) -> FaceThickness {
         let normals = outer.vertex_normals();
         self.cache.resize(outer.triangles.len(), None);
-        outer
+        let mut cache = std::mem::take(&mut self.cache);
+        let this = &*self;
+        let result = outer
             .triangles
             .par_iter()
-            .zip(self.cache.par_iter_mut())
+            .zip(cache.par_iter_mut())
             .map(|(tri, cache)| {
                 let p = tri.map(|v| outer.positions[v as usize]);
                 let n = tri.map(|v| normals[v as usize]);
@@ -340,25 +431,7 @@ impl Thickness<'_> {
                 {
                     return cached.result;
                 }
-                let mut minimum = f64::INFINITY;
-                let mut deficit = 0.0_f64;
-                for w in face_samples(p) {
-                    let point = p[0] * w[0] + p[1] * w[1] + p[2] * w[2];
-                    let normal = (n[0] * w[0] + n[1] * w[1] + n[2] * w[2]).normalize();
-                    let hit = self.bvh.closest_point(&self.inner.mesh, point).unwrap();
-                    let inside = self
-                        .bvh
-                        .raycast(&self.inner.mesh, point + self.axis * 1e-8, self.axis)
-                        .is_some();
-                    let d = if inside { -hit.distance } else { hit.distance };
-                    minimum = minimum.min(d);
-                    deficit = deficit.max(
-                        self.params
-                            .required_thickness(hit.point, normal, self.axis, &self.margin)
-                            - d,
-                    );
-                }
-                let result = (minimum, deficit);
+                let result = this.face(p, n, skip);
                 *cache = Some(ThicknessFace {
                     positions: p,
                     normals: n,
@@ -366,7 +439,56 @@ impl Thickness<'_> {
                 });
                 result
             })
-            .reduce(|| (f64::INFINITY, 0.0), |a, b| (a.0.min(b.0), a.1.max(b.1)))
+            .reduce(|| FaceThickness::NONE, FaceThickness::merge);
+        self.cache = cache;
+        result
+    }
+
+    /// The most any point with this normal may need, near the margin or not.
+    fn most_required(&self, normal: DVec3) -> f64 {
+        let full = self.params.full_thickness(normal, self.axis);
+        full.max(self.params.margin_thickness)
+    }
+
+    /// One query at the centre bounds the clearance of every sample from both
+    /// sides. The lower bound settles, without a query of its own, a sample
+    /// that is thick enough whatever its distance from the margin; the upper
+    /// one shortens the other queries. Neither changes a measured value.
+    fn face(&self, p: [DVec3; 3], n: [DVec3; 3], skip: bool) -> FaceThickness {
+        const ROUNDING: f64 = 1e-9;
+        let mut result = FaceThickness::NONE;
+        let centre = (p[0] + p[1] + p[2]) / 3.0;
+        let clearance = self
+            .bvh
+            .closest_point(&self.inner.mesh, centre)
+            .unwrap()
+            .distance;
+        for w in face_samples(p) {
+            let point = p[0] * w[0] + p[1] * w[1] + p[2] * w[2];
+            let normal = (n[0] * w[0] + n[1] * w[1] + n[2] * w[2]).normalize();
+            let inside = self
+                .bvh
+                .raycast(&self.inner.mesh, point + self.axis * 1e-8, self.axis)
+                .is_some();
+            let away = point.distance(centre);
+            let at_least = clearance - away - ROUNDING;
+            if skip && !inside && at_least >= self.most_required(normal) {
+                result.skipped = result.skipped.min(at_least);
+                continue;
+            }
+            let hit = self
+                .bvh
+                .closest_point_within(&self.inner.mesh, point, clearance + away + ROUNDING)
+                .unwrap();
+            let d = if inside { -hit.distance } else { hit.distance };
+            result.minimum = result.minimum.min(d);
+            result.deficit = result.deficit.max(
+                self.params
+                    .required_thickness(hit.point, normal, self.axis, &self.margin)
+                    - d,
+            );
+        }
+        result
     }
 }
 
@@ -598,9 +720,10 @@ pub fn adapt_to_neighbours(
         })
         .find(|&polar| check_faces(&outer, &reference, polar).is_ok())
         .ok_or(DesignError::CrownIntersection)?;
+    let inner_bvh = Bvh::build(&inner.mesh);
     let mut thickness = Thickness {
         inner,
-        bvh: Bvh::build(&inner.mesh),
+        bvh: &inner_bvh,
         margin: inner
             .boundary
             .iter()
@@ -633,15 +756,18 @@ pub fn adapt_to_neighbours(
         })
         .collect();
 
-    // The current closed crown, whose inside decides penetration signs.
-    let mut closed = crown.mesh.clone();
+    // The current closed crown, whose inside decides penetration signs: its
+    // faces outside the intaglio, which alone move.
+    let mut shell = shell_of(&crown.mesh, offset, inner.mesh.triangles.len());
+    let cap = outer.positions.len();
     let mut thickness_ok = true;
     let mut minimum = initial.0;
     for _ in 0..8 {
         let mut progress = 0.0_f64;
         for scan in scans.iter_mut().flatten() {
-            closed.positions[offset..].copy_from_slice(&outer.positions);
-            let solid = Solid::new(&closed).ok_or(DesignError::InvalidCrownSurface)?;
+            shell.positions[..cap].copy_from_slice(&outer.positions);
+            let solid = Solid::assembled(&inner.mesh, &inner_bvh, &shell)
+                .ok_or(DesignError::InvalidCrownSurface)?;
             let moves = scan.proposal(&outer, &original, &locked, adapt, &solid);
             let previous = outer.positions.clone();
             let proposed: Vec<_> = previous
@@ -711,9 +837,10 @@ pub fn adapt_to_neighbours(
         }
     }
     check_faces(&outer, &reference, polar)?;
-    check_crossings(&outer, &inner.mesh, &thickness.bvh, &edges, &inner_edges)?;
-    closed.positions[offset..].copy_from_slice(&outer.positions);
-    let solid = Solid::new(&closed).ok_or(DesignError::InvalidCrownSurface)?;
+    check_crossings(&outer, &inner.mesh, &inner_bvh, &edges, &inner_edges)?;
+    shell.positions[..cap].copy_from_slice(&outer.positions);
+    let solid = Solid::assembled(&inner.mesh, &inner_bvh, &shell)
+        .ok_or(DesignError::InvalidCrownSurface)?;
     // Signs depend on the whole crown, so the report measures afresh.
     let distances: Vec<_> = scans
         .iter_mut()
@@ -997,9 +1124,10 @@ pub fn contact_band_guarded(
             (p - base).dot(axis)
         })
         .collect();
+    let inner_bvh = Bvh::build(&inner.mesh);
     let mut thickness = Thickness {
         inner,
-        bvh: Bvh::build(&inner.mesh),
+        bvh: &inner_bvh,
         margin: inner
             .boundary
             .iter()
@@ -1014,20 +1142,21 @@ pub fn contact_band_guarded(
             deficit: thickness.measure(&outer).1,
         });
     }
-    let mut closed = crown.mesh.clone();
+    let mut shell = shell_of(&crown.mesh, offset, inner.mesh.triangles.len());
+    let cap = outer.positions.len();
     let mut report = ContactBandReport::default();
     for (side, scan) in [mesial, distal].into_iter().enumerate() {
         let Some(scan) = scan else { continue };
         let bvh = Bvh::build(scan);
-        closed.positions[offset..].copy_from_slice(&outer.positions);
+        shell.positions[..cap].copy_from_slice(&outer.positions);
         let base = outer.positions.clone();
         let triangles = outer.triangles.clone();
         // Minimum signed distance over vertices and the samples of faces that
         // touch a moved vertex (all faces when nothing moved yet).
         let gap = |positions: &[DVec3], moved: &[bool]| -> Option<f64> {
-            let mut closed = closed.clone();
-            closed.positions[offset..].copy_from_slice(positions);
-            let solid = Solid::new(&closed)?;
+            let mut shell = shell.clone();
+            shell.positions[..cap].copy_from_slice(positions);
+            let solid = Solid::assembled(&inner.mesh, &inner_bvh, &shell)?;
             let vertices = positions
                 .par_iter()
                 .map(|&p| distance(p, scan, &bvh, Some(&solid)).0)
@@ -1047,7 +1176,8 @@ pub fn contact_band_guarded(
                 .reduce(|| f64::INFINITY, f64::min);
             Some(vertices.min(faces))
         };
-        let solid = Solid::new(&closed).ok_or(DesignError::InvalidCrownSurface)?;
+        let solid = Solid::assembled(&inner.mesh, &inner_bvh, &shell)
+            .ok_or(DesignError::InvalidCrownSurface)?;
         let Some((seed, start)) = (0..base.len())
             .filter(|&v| !locked[v])
             .map(|v| (v, distance(base[v], scan, &bvh, Some(&solid)).0))
@@ -1295,7 +1425,7 @@ pub fn contact_band_guarded(
     if !radial_ok(&outer, polar.origin - axis * 0.01) {
         return Err(DesignError::CrownIntersection);
     }
-    check_crossings(&outer, &inner.mesh, &thickness.bvh, &edges, &inner_edges)?;
+    check_crossings(&outer, &inner.mesh, &inner_bvh, &edges, &inner_edges)?;
     let mut result = crown.mesh.clone();
     result.positions[offset..].copy_from_slice(&outer.positions);
     if result.signed_volume() <= 0.0 {
@@ -1329,4 +1459,104 @@ fn radial_ok(mesh: &TriMesh, pole: DVec3) -> bool {
             && cross.length_squared() >= 1e-24
             && cross.dot((a + b + c) / 3.0 - pole) > 0.0
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::synthetic::crown_template;
+    use crate::testutil::Lcg;
+    use crate::{InnerSurfaceParams, StumpParams, auto_placement, inner_surface, prepared_stump};
+
+    fn crown_on_a_stump() -> (InnerSurface, Crown, CrownParams) {
+        let die = prepared_stump(&StumpParams {
+            segments: 96,
+            wall_steps: 12,
+            ..Default::default()
+        })
+        .unwrap();
+        let options = InnerSurfaceParams {
+            grid_step: 0.08,
+            ..Default::default()
+        };
+        let inner = inner_surface(&die.mesh, &die.region, &die.margin, die.axis, &options).unwrap();
+        let (template, cervical) = crown_template(4.0, 5.5, 48, 14).unwrap();
+        let params = CrownParams::new(0.8, 0.5);
+        let mut placement = auto_placement(&inner, &template, &cervical, die.axis, None);
+        placement.scale *= DVec3::new(1.35, 1.35, 1.12);
+        let crown =
+            super::super::build_crown(&inner, &template, &cervical, placement, &params).unwrap();
+        (inner, crown, params)
+    }
+
+    /// The crown split into its fixed intaglio and the rest classifies points
+    /// and measures depths as the whole closed mesh does.
+    #[test]
+    fn assembled_solid_matches_the_whole_crown() {
+        let (inner, crown, _) = crown_on_a_stump();
+        let whole = Solid::new(&crown.mesh).unwrap();
+        let bvh = Bvh::build(&inner.mesh);
+        let offset = inner.mesh.positions.len();
+        let shell = shell_of(&crown.mesh, offset, inner.mesh.triangles.len());
+        assert_eq!(
+            shell.positions[..crown.mesh.positions.len() - offset],
+            crown.mesh.positions[offset..]
+        );
+        let split = Solid::assembled(&inner.mesh, &bvh, &shell).unwrap();
+        let mut rng = Lcg::new(0x501d);
+        let (centre, size) = ((whole.lo + whole.hi) / 2.0, whole.hi - whole.lo);
+        let mut inside = 0;
+        for _ in 0..4000 {
+            let u = DVec3::new(rng.unit(), rng.unit(), rng.unit()) - 0.5;
+            let p = centre + u * size * 1.1;
+            assert_eq!(split.contains(p), whole.contains(p), "{p}");
+            assert_eq!(split.depth(p), whole.depth(p), "{p}");
+            inside += usize::from(split.contains(p));
+        }
+        assert!((400..3600).contains(&inside), "{inside} points inside");
+    }
+
+    /// Leaving out samples that are surely thick enough changes neither the
+    /// smallest clearance nor the shortfall, on a sound crown and a thin one.
+    #[test]
+    fn quick_thickness_equals_the_full_measurement() {
+        let (inner, crown, params) = crown_on_a_stump();
+        let bvh = Bvh::build(&inner.mesh);
+        let offset = inner.mesh.positions.len();
+        let faces = inner.mesh.triangles.len();
+        let mut outer = shell_of(&crown.mesh, offset, faces);
+        let cap = crown.mesh.positions.len() - offset;
+        outer
+            .triangles
+            .retain(|t| t.iter().all(|&v| (v as usize) < cap));
+        let axis = unit_axis(inner.axis).unwrap();
+        let margin: Vec<DVec3> = inner
+            .boundary
+            .iter()
+            .map(|&v| inner.mesh.positions[v as usize])
+            .collect();
+        let mut skipped = false;
+        for sink in [0.0, 0.3, 0.9, 1.6] {
+            for p in &mut outer.positions {
+                *p -= axis * sink;
+            }
+            let mut thickness = Thickness {
+                inner: &inner,
+                bvh: &bvh,
+                margin: margin.clone(),
+                axis,
+                params: &params,
+                cache: Vec::new(),
+            };
+            let full = thickness.pass(&outer, false);
+            thickness.cache.clear();
+            skipped |= thickness.pass(&outer, true).skipped.is_finite();
+            thickness.cache.clear();
+            assert_eq!(thickness.measure(&outer), (full.minimum, full.deficit));
+            for p in &mut outer.positions {
+                *p += axis * sink;
+            }
+        }
+        assert!(skipped, "nothing was left out");
+    }
 }

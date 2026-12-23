@@ -72,11 +72,17 @@ impl CrownParams {
         axis: DVec3,
         margin: &[DVec3],
     ) -> f64 {
-        let facing = smoothstep((normal.dot(axis) * 2.0).clamp(0.0, 1.0));
-        let full = self.min_wall + (self.min_occlusal - self.min_wall) * facing;
+        let full = self.full_thickness(normal, axis);
         let ramp =
             smoothstep((polyline_distance(contact, margin) / self.thickness_ramp).clamp(0.0, 1.0));
         self.margin_thickness + (full - self.margin_thickness) * ramp
+    }
+
+    /// Required thickness for this outward normal away from the margin: no
+    /// point with that normal needs more.
+    fn full_thickness(&self, normal: DVec3, axis: DVec3) -> f64 {
+        let facing = smoothstep((normal.dot(axis) * 2.0).clamp(0.0, 1.0));
+        self.min_wall + (self.min_occlusal - self.min_wall) * facing
     }
 }
 
