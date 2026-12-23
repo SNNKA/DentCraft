@@ -1963,11 +1963,13 @@ fn thicken(
     result
 }
 
-/// A thickening pass that stretched a face by this much (mm) has run away: a face
-/// held back by a fold keeps its deficit while its neighbours move out for ever.
-/// Such a pass never ends well, and as faces are sampled every 0.1 mm its last
-/// rounds took minutes.
+/// A thickening pass has run away once it stretched a face by this much (mm) and
+/// its deficit has not shrunk for `RUNAWAY_ROUNDS`: a face held back by a fold
+/// keeps its deficit while its neighbours move out for ever. As faces are sampled
+/// every 0.1 mm, the last rounds of such a pass took minutes. Stretch alone is no
+/// sign of it: a pass that still converges may stretch a face by 8 mm.
 const RUNAWAY_STRETCH_MM: f64 = 5.0;
+const RUNAWAY_ROUNDS: usize = 30;
 
 fn longest_edge(mesh: &TriMesh) -> f64 {
     let at = |v: u32| mesh.positions[v as usize];
@@ -2016,6 +2018,7 @@ fn thicken_pass(
     let mut vertex_queries = vec![None; outer.positions.len()];
     let mut worst = f64::INFINITY;
     let stretch_limit = longest_edge(outer) + RUNAWAY_STRETCH_MM;
+    let (mut best, mut stalled) = (f64::INFINITY, 0);
     for _ in 0..160 {
         let normals = outer.vertex_normals();
         vertex_queries
@@ -2127,6 +2130,11 @@ fn thicken_pass(
                 ledge_smoothing: None,
             });
         }
+        if worst < best - 1e-6 {
+            (best, stalled) = (worst, 0);
+        } else {
+            stalled += 1;
+        }
         let mut moves = vec![0.0_f64; outer.positions.len()];
         for (tri, correction) in outer.triangles.iter().zip(corrections) {
             for (i, &vertex) in tri.iter().enumerate() {
@@ -2199,7 +2207,7 @@ fn thicken_pass(
         if !accepted {
             return Err(DesignError::CrownIntersection);
         }
-        if longest_edge(outer) > stretch_limit {
+        if stalled >= RUNAWAY_ROUNDS && longest_edge(outer) > stretch_limit {
             break;
         }
     }
