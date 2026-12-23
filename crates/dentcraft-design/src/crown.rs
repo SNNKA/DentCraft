@@ -44,6 +44,11 @@ pub struct CrownParams {
     /// Using the inner contact keeps the cervical target exactly at the ledge
     /// thickness, including on a horizontal shoulder.
     pub thickness_ramp: f64,
+    /// Whether [`build_crown`] may, once every ordinary attempt has failed,
+    /// widen the cervical falloff and raise the radial pole (default `true`).
+    /// A caller with several placements to choose from can switch it off to try
+    /// them all at the ordinary pole first.
+    pub raise_pole: bool,
 }
 
 impl CrownParams {
@@ -83,6 +88,7 @@ impl Default for CrownParams {
             min_occlusal: 1.0,
             min_wall: 0.6,
             thickness_ramp: 1.0,
+            raise_pole: true,
         }
     }
 }
@@ -775,10 +781,15 @@ fn segment_to_polyline_distance_2d(
 /// folded or thin crown. Returns the loop, which has one vertex per kept margin
 /// edge (one per margin vertex when nothing inverts), and its angle-sorted
 /// vertex indices.
+///
+/// `strict` rejects an outline whose dropped run is longer than twice the ledge,
+/// or that needs an edge dropped for clearance: such a ledge bridges the margin
+/// with chords the closing band may drag through the intaglio.
 fn offset_margin(
     margin: &[DVec3],
     polar: Polar,
     thickness: f64,
+    strict: bool,
 ) -> Result<(Vec<DVec3>, AngleLoop), DesignError> {
     let reject = || DesignError::UnsupportedMarginOffset { thickness };
     if !thickness.is_finite() || thickness <= 0.0 || margin.len() < 3 {
@@ -893,6 +904,9 @@ fn offset_margin(
                 }
             })
             .collect();
+        if !under_clearance.is_empty() && strict {
+            return Err(reject());
+        }
         if !under_clearance.is_empty() {
             under_clearance.sort_by(|a, b| {
                 a.1.total_cmp(&b.1)
@@ -918,9 +932,22 @@ fn offset_margin(
     {
         return Err(reject());
     }
+    let m = kept.len();
+    if strict {
+        let longest = (0..m)
+            .map(|k| {
+                let (a, b) = (kept[(k + m - 1) % m], kept[k]);
+                (1..(b + n - a) % n)
+                    .map(|s| pts[(a + s + 1) % n].distance(pts[(a + s) % n]))
+                    .sum::<f64>()
+            })
+            .fold(0.0, f64::max);
+        if longest > 2.0 * thickness {
+            return Err(reject());
+        }
+    }
     // The 3D loop keeps the axial coordinate of the margin vertex it offsets
     // (the mean over a joined run); only the perpendicular component moves.
-    let m = kept.len();
     let offset3d: Vec<_> = (0..m)
         .map(|k| {
             let (a, b) = (kept[(k + m - 1) % m], kept[k]);
@@ -1271,7 +1298,9 @@ fn trim_cervical_skirt(
 /// with [`polar_offset_margin`]: a smooth, star-shaped ledge sampled on uniform
 /// polar rays that still keeps at least `margin_thickness` from every point of
 /// the margin, at increasing axial smoothing, and the fitted band's displacement
-/// is relaxed harmonically. The certificates are the same for every attempt.
+/// is relaxed harmonically. Only when all of these fail are they repeated with a
+/// wider cervical falloff and a radial pole raised into the crown cavity (deep
+/// scallops). The certificates are the same for every attempt.
 pub fn build_crown(
     inner: &InnerSurface,
     template: &TriMesh,
@@ -1279,21 +1308,42 @@ pub fn build_crown(
     placement: CrownPlacement,
     params: &CrownParams,
 ) -> Result<Crown, DesignError> {
-    let mut result = assemble_crown(inner, template, cervical, placement, params, None);
-    for sigma in SMOOTH_LEDGE_SIGMAS {
-        match result {
-            Err(
-                DesignError::UnsupportedMarginOffset { .. }
+    let ledges = || {
+        std::iter::once(Ledge::Exact)
+            .chain(SMOOTH_LEDGE_SIGMAS.map(Ledge::Smooth))
+            .chain([Ledge::Bridged])
+    };
+    let mut result = Err(DesignError::CrownIntersection);
+    // The pole search comes after every ledge at the ordinary pole: a crown
+    // certified there keeps its cervical profile, while on scanned molars the
+    // raised pole used to win over the smooth ledge with a worse band.
+    for (widen, ledge) in ledges()
+        .map(|l| (false, l))
+        .chain(ledges().map(|l| (true, l)).filter(|_| params.raise_pole))
+    {
+        result = assemble_crown(inner, template, cervical, placement, params, ledge, widen);
+        if !matches!(
+            result,
+            Err(DesignError::UnsupportedMarginOffset { .. }
                 | DesignError::UnsupportedCrownOutline
                 | DesignError::CrownIntersection
-                | DesignError::CrownThickness { .. },
-            ) => {
-                result = assemble_crown(inner, template, cervical, placement, params, Some(sigma));
-            }
-            _ => break,
+                | DesignError::CrownThickness { .. })
+        ) {
+            break;
         }
     }
     result
+}
+
+/// How one attempt of [`build_crown`] lays the cervical ledge.
+#[derive(Clone, Copy, Debug)]
+enum Ledge {
+    /// Mitred offset of the margin, joining only bends smaller than the ledge.
+    Exact,
+    /// [`polar_offset_margin`] with this axial low-pass width.
+    Smooth(f64),
+    /// Mitred offset bridging any notch that leaves it clear of the margin.
+    Bridged,
 }
 
 /// Axial low-pass widths (mm of arc) of the smooth ledge, tried in turn: the
@@ -1306,7 +1356,8 @@ fn assemble_crown(
     cervical: &[u32],
     placement: CrownPlacement,
     params: &CrownParams,
-    smooth_ledge: Option<f64>,
+    ledge: Ledge,
+    widen: bool,
 ) -> Result<Crown, DesignError> {
     validate_surface(template, cervical)?;
     let inner_edges = validate_surface(&inner.mesh, &inner.boundary)?;
@@ -1371,10 +1422,15 @@ fn assemble_crown(
         .map(|p| p.dot(pz))
         .fold(f64::INFINITY, f64::min);
     let bvh = Bvh::build(&inner.mesh);
+    let smooth_ledge = match ledge {
+        Ledge::Smooth(sigma) => Some(sigma),
+        Ledge::Exact | Ledge::Bridged => None,
+    };
     let (offset, offset_angles) = if let Some(sigma) = smooth_ledge {
         polar_offset_margin(&margin, polar, params.margin_thickness, sigma)?
     } else {
-        offset_margin(&margin, polar, params.margin_thickness)?
+        let strict = matches!(ledge, Ledge::Exact);
+        offset_margin(&margin, polar, params.margin_thickness, strict)?
     };
     let center = centroid(template, cervical).unwrap();
     let mut outer = template.clone();
@@ -1475,7 +1531,8 @@ fn assemble_crown(
             let mut best_polar = polar;
             let mut best_span = 2.0;
             let mut best_bad = count_bad_radial(&outer, polar);
-            for &span_factor in &[2.0, 3.0, 4.0, 6.0] {
+            let factors: &[f64] = if widen { &[2.0, 3.0, 4.0, 6.0] } else { &[] };
+            for &span_factor in factors {
                 let candidate_locks = if span_factor == 2.0 {
                     band_locks.clone()
                 } else {
@@ -1523,7 +1580,7 @@ fn assemble_crown(
                 .map(|i| outer.triangle_cross(i))
                 .collect();
             if best_bad > 0 {
-                unfold_band(&mut outer, &fitted_ref, &band_locks, polar)?;
+                unfold_band(&mut outer, &fitted_ref, &band_locks, polar, widen)?;
             }
         }
         reference = (0..outer.triangles.len())
@@ -1587,6 +1644,9 @@ fn assemble_crown(
             }
         }
     }
+    // Nothing above covers the band itself: a chord bridging a notch can cut
+    // through the intaglio, and about a raised pole the cap can dip through it.
+    check_band_crossings(&mesh, band_start, offset, &inner.mesh, &outer)?;
     let volume = mesh.signed_volume();
     if !seam.is_empty()
         || !volume.is_finite()
@@ -1649,6 +1709,7 @@ fn unfold_band(
     reference: &[DVec3],
     locked: &[bool],
     polar: Polar,
+    refold: bool,
 ) -> Result<(), DesignError> {
     let initial = mesh.positions.clone();
     let pole = polar.origin - polar.z * 0.01;
@@ -1656,14 +1717,17 @@ fn unfold_band(
     // faces themselves. Only preserve orientation against faces whose initial
     // normal already points outward radially; folded faces must be free to turn
     // past 90 degrees into positive radial Jacobian.
+    // Only with `refold` (the last-resort attempts): it lets a tighter ledge pass
+    // whose contacts on scanned molars are worse than the next smoother one's.
     let valid_ref: Vec<bool> = reference
         .iter()
         .enumerate()
         .map(|(f, &normal)| {
             let [a, b, c] = mesh.triangle(f);
-            normal.is_finite()
-                && normal.length_squared() >= 1e-24
-                && normal.dot((a + b + c) / 3.0 - pole) > 0.0
+            !refold
+                || normal.is_finite()
+                    && normal.length_squared() >= 1e-24
+                    && normal.dot((a + b + c) / 3.0 - pole) > 0.0
         })
         .collect();
     for _ in 0..4096 {
@@ -2156,6 +2220,61 @@ fn check_crossings(
     Ok(())
 }
 
+/// The closing band (`mesh` triangles from `band_start`) against the intaglio and
+/// the cap: a surface edge piercing the band, or a band edge from the margin to
+/// the ledge piercing a surface. Contacts at shared loop vertices do not count.
+fn check_band_crossings(
+    mesh: &TriMesh,
+    band_start: usize,
+    offset: u32,
+    inner: &TriMesh,
+    outer: &TriMesh,
+) -> Result<(), DesignError> {
+    let band = TriMesh::new(
+        mesh.positions.clone(),
+        mesh.triangles[band_start..].to_vec(),
+    );
+    let shared: HashSet<u32> = band.triangles.iter().flatten().copied().collect();
+    let band_bvh = Bvh::build(&band);
+    // Every hit but those at the ends; a shared loop vertex can only be an end.
+    let pierces = |target: &TriMesh, bvh: &Bvh, a: DVec3, b: DVec3| {
+        let (start, span) = (a.lerp(b, 1e-6), (b - a) * (1.0 - 2e-6));
+        bvh.raycast(target, start, span)
+            .is_some_and(|hit| (0.0..=1.0).contains(&hit.t))
+    };
+    for (surface, base) in [(inner, 0), (outer, offset)] {
+        let surface_pierces = surface.triangles.par_iter().any(|t| {
+            (0..3).any(|k| {
+                let (a, b) = (t[k], t[(k + 1) % 3]);
+                !(shared.contains(&(a + base)) && shared.contains(&(b + base)))
+                    && pierces(
+                        &band,
+                        &band_bvh,
+                        surface.positions[a as usize],
+                        surface.positions[b as usize],
+                    )
+            })
+        });
+        let bvh = Bvh::build(surface);
+        let band_pierces = band.triangles.par_iter().any(|t| {
+            (0..3).any(|k| {
+                let (a, b) = (t[k], t[(k + 1) % 3]);
+                (a < offset) != (b < offset)
+                    && pierces(
+                        surface,
+                        &bvh,
+                        mesh.positions[a as usize],
+                        mesh.positions[b as usize],
+                    )
+            })
+        });
+        if surface_pierces || band_pierces {
+            return Err(DesignError::CrownIntersection);
+        }
+    }
+    Ok(())
+}
+
 fn stitch(mesh: &mut TriMesh, inner: &[(f64, u32)], outer: &[(f64, u32)], offset: u32) {
     let (mut i, mut j) = (0, 0);
     // Both loops sorted from the same angular origin. Unwrap the final edge.
@@ -2473,7 +2592,7 @@ mod tests {
                 .iter()
                 .map(|v| inner.mesh.positions[v.1 as usize])
                 .collect();
-            let (offset, angles) = offset_margin(&margin, polar, 0.08).unwrap();
+            let (offset, angles) = offset_margin(&margin, polar, 0.08, false).unwrap();
             (polar, margin, offset, angles)
         };
         // Aim the polar x axis between the margin vertex whose offset moves
@@ -2743,9 +2862,11 @@ mod tests {
         let step = |a: f64| ((a - 2.2) / 0.09).clamp(0.0, 1.0);
         let climbing = ring(&|a| 5.3 - 1.4 * step(a), &|a| -0.9 + 2.4 * step(a));
         let t = 0.08;
-        let exact = offset_margin(&zigzag, polar, t).map(|_| ());
+        // Since #21 the exact ledge drops the doubled-back edges, but the result
+        // still turns back about the pole: `build_crown` moves on to the smooth one.
+        let exact = offset_margin(&zigzag, polar, t, false).map(|_| ());
         assert!(
-            matches!(exact, Err(DesignError::UnsupportedMarginOffset { .. })),
+            matches!(exact, Err(DesignError::UnsupportedCrownOutline)),
             "{exact:?}"
         );
         for margin in [zigzag, climbing] {
@@ -3159,7 +3280,7 @@ mod tests {
             .map(|v| inner.mesh.positions[v.1 as usize])
             .collect();
         let (offset, offset_angles) =
-            offset_margin(&margin, default_polar, params.margin_thickness).unwrap();
+            offset_margin(&margin, default_polar, params.margin_thickness, false).unwrap();
         let center = centroid(&template, &cervical).unwrap();
         let mut probe = template.clone();
         for p in &mut probe.positions {
@@ -3204,6 +3325,47 @@ mod tests {
 
         let crown = build_crown(&inner, &template, &cervical, placement, &params).unwrap();
         verify(&crown, &inner, &die, &params);
+
+        // `build_crown` now settles this one with the smooth ledge; the raised pole
+        // stays its last resort, so run that attempt on its own.
+        let crown = assemble_crown(
+            &inner,
+            &template,
+            &cervical,
+            placement,
+            &params,
+            Ledge::Exact,
+            true,
+        )
+        .unwrap();
+        verify(&crown, &inner, &die, &params);
+        // The contact step must accept the crown about the pole it was built with:
+        // no pole from the margin centroid down certifies this cap.
+        let raised = (crown.report.pole - margin_center).dot(pz);
+        let mut adapted = crown.clone();
+        crate::adapt_to_neighbours(
+            &mut adapted,
+            &inner,
+            &params,
+            &crate::AdaptParams::default(),
+            None,
+            None,
+            None,
+        )
+        .unwrap_or_else(|e| panic!("contacts with the pole {raised:.2} mm up: {e:?}"));
+        let mut without_pole = crown.clone();
+        without_pole.report.pole = DVec3::ZERO;
+        assert!(raised > 0.0);
+        let refused = crate::adapt_to_neighbours(
+            &mut without_pole,
+            &inner,
+            &params,
+            &crate::AdaptParams::default(),
+            None,
+            None,
+            None,
+        );
+        assert!(refused.is_err(), "{refused:?}");
     }
 
     fn push_straight_interior(pts: &mut Vec<DVec2>, a: DVec2, b: DVec2) {
@@ -3305,7 +3467,7 @@ mod tests {
             polar.ordered(&margin_mesh, &margin_boundary).is_ok(),
             "test margin must be star-shaped about polar.origin"
         );
-        let (offset3d, angles) = offset_margin(margin, polar, thickness)
+        let (offset3d, angles) = offset_margin(margin, polar, thickness, false)
             .unwrap_or_else(|e| panic!("offset_margin failed for thickness {thickness}: {e:?}"));
         let flat = |p: DVec3| {
             let d = p - polar.origin;
@@ -3566,10 +3728,10 @@ mod tests {
             DVec3::new(-3.0, 3.0, 0.0),
         ];
         for bad_thickness in [0.0, -0.08, f64::NAN, f64::INFINITY] {
-            assert!(offset_margin(&valid_square, polar, bad_thickness).is_err());
+            assert!(offset_margin(&valid_square, polar, bad_thickness, false).is_err());
         }
-        assert!(offset_margin(&[], polar, 0.08).is_err());
-        assert!(offset_margin(&valid_square[..2], polar, 0.08).is_err());
+        assert!(offset_margin(&[], polar, 0.08, false).is_err());
+        assert!(offset_margin(&valid_square[..2], polar, 0.08, false).is_err());
         assert!(
             offset_margin(
                 &[
@@ -3580,7 +3742,8 @@ mod tests {
                     DVec3::new(-3.0, 3.0, 0.0),
                 ],
                 polar,
-                0.08
+                0.08,
+                false
             )
             .is_err()
         );
@@ -3592,7 +3755,8 @@ mod tests {
                     DVec3::new(3.0, 0.0, 0.0),
                 ],
                 polar,
-                0.08
+                0.08,
+                false
             )
             .is_err()
         );
@@ -3605,12 +3769,13 @@ mod tests {
                     DVec3::new(-3.0, 3.0, 0.0),
                 ],
                 polar,
-                0.08
+                0.08,
+                false
             )
             .is_err()
         );
         let cw_square: Vec<DVec3> = valid_square.iter().copied().rev().collect();
-        assert!(offset_margin(&cw_square, polar, 0.08).is_err());
+        assert!(offset_margin(&cw_square, polar, 0.08, false).is_err());
     }
 
     #[test]

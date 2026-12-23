@@ -589,9 +589,9 @@ pub fn adapt_to_neighbours(
     // certifies the input: a crown whose band was grown by [`contact_band`]
     // can need one below the centroid.
     let center = centroid(&inner.mesh, &inner.boundary).unwrap();
-    let polar = pole_depths()
-        .map(|depth| Polar {
-            origin: center - axis * depth,
+    let polar = pole_origins(center, axis, crown)
+        .map(|origin| Polar {
+            origin,
             x: DVec3::X,
             y: DVec3::Y,
             z: axis,
@@ -780,6 +780,17 @@ fn pole_depths() -> impl Iterator<Item = f64> {
     (0..=24).map(|k| 0.25 * f64::from(k))
 }
 
+/// Pole candidates for certifying `crown`'s cap: from the margin centroid down,
+/// then the pole [`super::build_crown`] certified it about. The latter can lie
+/// beside the centroid (margin not star-shaped about it) or above it (deep
+/// scallop), where no pole on the way down would do.
+fn pole_origins(center: DVec3, axis: DVec3, crown: &Crown) -> impl Iterator<Item = DVec3> {
+    let built = crown.report.pole;
+    pole_depths()
+        .map(move |depth| center - axis * depth)
+        .chain((built.is_finite() && built != DVec3::ZERO).then_some(built))
+}
+
 /// Proximal contour of the cervical band, in mm.
 #[derive(Clone, Copy, Debug)]
 pub struct ContactBand {
@@ -961,9 +972,9 @@ pub fn contact_band_guarded(
     // take the shallowest on the axis, from the margin centroid down (deeper
     // poles tilt the rays and lift the band as it grows).
     let center = centroid(&inner.mesh, &inner.boundary).unwrap();
-    let polar = pole_depths()
-        .map(|depth| Polar {
-            origin: center - axis * depth,
+    let polar = pole_origins(center, axis, crown)
+        .map(|origin| Polar {
+            origin,
             x,
             y,
             z: axis,
