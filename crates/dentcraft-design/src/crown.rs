@@ -1963,6 +1963,22 @@ fn thicken(
     result
 }
 
+/// A thickening pass that stretched a face by this much (mm) has run away: a face
+/// held back by a fold keeps its deficit while its neighbours move out for ever.
+/// Such a pass never ends well, and as faces are sampled every 0.1 mm its last
+/// rounds took minutes.
+const RUNAWAY_STRETCH_MM: f64 = 5.0;
+
+fn longest_edge(mesh: &TriMesh) -> f64 {
+    let at = |v: u32| mesh.positions[v as usize];
+    mesh.triangles
+        .iter()
+        .flat_map(|t| (0..3).map(move |i| (t[i], t[(i + 1) % 3])))
+        .map(|(a, b)| at(a).distance_squared(at(b)))
+        .fold(0.0, f64::max)
+        .sqrt()
+}
+
 fn thicken_pass(
     outer: &mut TriMesh,
     locked: &[bool],
@@ -1999,6 +2015,7 @@ fn thicken_pass(
     // closest contact and inside status depend only on position, not normals.
     let mut vertex_queries = vec![None; outer.positions.len()];
     let mut worst = f64::INFINITY;
+    let stretch_limit = longest_edge(outer) + RUNAWAY_STRETCH_MM;
     for _ in 0..160 {
         let normals = outer.vertex_normals();
         vertex_queries
@@ -2181,6 +2198,9 @@ fn thicken_pass(
         }
         if !accepted {
             return Err(DesignError::CrownIntersection);
+        }
+        if longest_edge(outer) > stretch_limit {
+            break;
         }
     }
     Err(DesignError::CrownThickness { deficit: worst })
