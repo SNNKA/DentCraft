@@ -45,7 +45,8 @@ pub struct CrownParams {
     /// thickness, including on a horizontal shoulder.
     pub thickness_ramp: f64,
     /// Whether [`build_crown`] may, once every ordinary attempt has failed,
-    /// widen the cervical falloff and raise the radial pole (default `true`).
+    /// bridge notches of the margin, widen the cervical falloff and raise the
+    /// radial pole (default `true`).
     /// A caller with several placements to choose from can switch it off to try
     /// them all at the ordinary pole first.
     pub raise_pole: bool,
@@ -1319,7 +1320,8 @@ pub fn build_crown(
     // raised pole used to win over the smooth ledge with a worse band.
     for (widen, ledge) in ledges()
         .map(|l| (false, l))
-        .chain(ledges().map(|l| (true, l)).filter(|_| params.raise_pole))
+        .chain(ledges().map(|l| (true, l)))
+        .filter(|(widen, l)| params.raise_pole || !(*widen || matches!(l, Ledge::Bridged)))
     {
         result = assemble_crown(inner, template, cervical, placement, params, ledge, widen);
         if !matches!(
