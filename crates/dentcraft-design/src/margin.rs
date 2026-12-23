@@ -17,6 +17,12 @@ const FUSED_BAND_STEPS: usize = 3;
 /// Detection stage reported when the stump is fused to a neighbour: final,
 /// since no pass or centre can find a margin between fused teeth.
 const FUSED_STAGE: &str = "the stump wall opens into a neighbouring tooth (fused contact)";
+
+/// Plausible 3D perimeter range (in millimetres) for a single-tooth preparation
+/// margin. Large scalloped maxillary molars routinely reach 46–52 mm in 3D,
+/// while runaway multi-tooth loops exceed 60 mm.
+pub const PROPOSAL_MARGIN_LENGTH_MM: std::ops::RangeInclusive<f64> = 8.0..=55.0;
+
 /// How far a followed curve may stray from a scan vertex before coming back to
 /// it and still count as noise around that vertex rather than touching itself.
 const FOLLOW_EXCURSION_MM: f64 = 0.5;
@@ -532,7 +538,7 @@ impl MarginTracer {
     /// Sectors without ridge evidence (a ragged scan or a neighbouring
     /// preparation) are bridged if few and narrow enough.
     /// The final projected loop must be simple, enclose the seed and measure
-    /// 8–45 mm. When no steep stump wall bounds the search, the search is
+    /// 8–55 mm. When no steep stump wall bounds the search, the search is
     /// retried accepting tapered walls (see `TAPERED_WALL`). When both fail,
     /// both are retried from the top of the stump (`stump_top`) instead of the
     /// clicked point: a click on a face of the stump, off its top, leaves the
@@ -670,7 +676,7 @@ impl MarginTracer {
                 stage: "no surface route joins the refined ring of ridges",
             })?;
         validate_proposal(&margin, center, axis).map_err(|_| DesignError::MarginDetect {
-            stage: "the margin is not a simple 8-45 mm loop around the seed",
+            stage: "the margin is not a simple 8-55 mm loop around the seed",
         })?;
         let encloses = |m: &Margin| enclose.is_none_or(|p| validate_proposal(m, p, axis).is_ok());
         if !encloses(&margin) {
@@ -1530,7 +1536,7 @@ fn validate_proposal(margin: &Margin, seed: DVec3, axis: DVec3) -> Result<(), De
         .zip(margin.points.iter().cycle().skip(1))
         .map(|(a, b)| a.distance(*b))
         .sum();
-    if !(8.0..=45.0).contains(&length) || !polygon.contains(glam::DVec2::ZERO) {
+    if !PROPOSAL_MARGIN_LENGTH_MM.contains(&length) || !polygon.contains(glam::DVec2::ZERO) {
         return Err(DesignError::InvalidMargin);
     }
     Ok(())
@@ -2270,7 +2276,7 @@ mod tests {
             vertices: vec![],
         };
         assert!(validate_proposal(&circle(3.0), axis * 5.0, axis).is_ok());
-        for radius in [0.5, 8.0] {
+        for radius in [0.5, 9.5] {
             assert_eq!(
                 validate_proposal(&circle(radius), DVec3::ZERO, axis),
                 Err(DesignError::InvalidMargin)
@@ -3269,5 +3275,54 @@ mod tests {
         // No member may close the ring: every sector jumps 2 mm from the last.
         let zigzag = ring_input(|s| vec![(if s % 2 == 0 { 3.0 } else { 5.0 }, 1.0)]);
         assert!(join_ring(&zigzag, |_| 1.0).is_err());
+    }
+
+    #[test]
+    fn validate_proposal_accepts_large_scalloped_molar_and_rejects_degenerate_loops() {
+        let loop_of = |rx: f64, ry: f64, scallop: f64, n: usize| {
+            let points: Vec<DVec3> = (0..n)
+                .map(|i| {
+                    let t = TAU * i as f64 / n as f64;
+                    DVec3::new(rx * t.cos(), ry * t.sin(), scallop * (2.0 * t).cos())
+                })
+                .collect();
+            let vertices: Vec<u32> = (0..n as u32).collect();
+            Margin { points, vertices }
+        };
+
+        // Degenerate / empty / tiny loops fail.
+        assert!(
+            validate_proposal(
+                &Margin {
+                    points: vec![],
+                    vertices: vec![]
+                },
+                DVec3::ZERO,
+                DVec3::Z
+            )
+            .is_err()
+        );
+        assert!(validate_proposal(&loop_of(1.0, 1.0, 0.0, 48), DVec3::ZERO, DVec3::Z).is_err());
+
+        // Large scalloped maxillary molar (~48 mm 3D perimeter) is accepted.
+        let large_molar = loop_of(6.6, 7.2, 2.0, 128);
+        let len: f64 = large_molar
+            .points
+            .iter()
+            .zip(large_molar.points.iter().cycle().skip(1))
+            .map(|(a, b)| a.distance(*b))
+            .sum();
+        assert!(
+            (46.0..=52.0).contains(&len),
+            "expected large molar perimeter in 46..=52 mm, got {len:.2}"
+        );
+        assert!(validate_proposal(&large_molar, DVec3::ZERO, DVec3::Z).is_ok());
+
+        // Seed outside the loop is rejected.
+        assert!(validate_proposal(&large_molar, DVec3::new(15.0, 0.0, 0.0), DVec3::Z).is_err());
+
+        // Runaway multi-tooth loop (> 55 mm) is rejected.
+        let multi_tooth = loop_of(9.5, 9.5, 0.0, 96);
+        assert!(validate_proposal(&multi_tooth, DVec3::ZERO, DVec3::Z).is_err());
     }
 }

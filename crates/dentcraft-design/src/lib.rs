@@ -1,7 +1,8 @@
-//! Insertion axes, undercut maps and crown intaglio surfaces. Geometry uses `f64`,
-//! distances are millimetres, and angles in the public API are degrees.
+//! Insertion axes, undercut maps, crown intaglio surfaces and bridge connector checks. Geometry
+//! uses `f64`, distances are millimetres, and angles in the public API are degrees.
 
 pub mod axis;
+pub mod connector;
 pub mod crown;
 pub mod error;
 pub mod inner;
@@ -16,9 +17,17 @@ pub use margin_overhang::{MarginOverhang, SEAL_BAND_MM, margin_overhang};
 mod review_regressions;
 
 pub use axis::{
-    AxisResult, UndercutMap, UndercutParams, average_normal, best_insertion_axis,
+    AbutmentRef, AxisResult, CommonAxisResult, UndercutMap, UndercutParams, average_normal,
+    best_common_insertion_axis, best_common_insertion_axis_with_params, best_insertion_axis,
     best_insertion_axis_with_margin, best_insertion_axis_with_margin_and_params,
     best_insertion_axis_with_params, undercut_map, undercut_map_with_params,
+};
+pub use connector::{
+    CONNECTOR_MARGINAL_FACTOR, ConnectorCheck, ConnectorMeasureParams, ConnectorMeasurement,
+    ConnectorSlice, ConnectorStatus, check_connector_area, check_connector_area_with_params,
+    check_units_connector_area, check_units_connector_area_with_params, classify_connector_area,
+    measure_connector_area, measure_connector_area_with_params, measure_units_connector_area,
+    measure_units_connector_area_with_params, meshes_touch,
 };
 pub use contacts::{
     AdaptParams, AdaptReport, CONTACT_TOLERANCE_MM, ContactBand, ContactBandReport,
@@ -35,7 +44,7 @@ pub use synthetic::{PreparedStump, StumpParams, prepared_stump};
 
 pub mod margin;
 pub mod orient;
-pub use margin::{Margin, MarginTracer};
+pub use margin::{Margin, MarginTracer, PROPOSAL_MARGIN_LENGTH_MM};
 pub use orient::{JawFrame, arch_front, jaw_frame, occlusal_direction};
 pub use synthetic::{FinishLine, ToothParams, prepared_tooth};
 

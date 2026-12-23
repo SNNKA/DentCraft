@@ -1281,6 +1281,7 @@ mod tests {
                 min_thickness: 0.5,
                 thickened_area: 0.0,
                 max_thickening: 0.0,
+                ..Default::default()
             },
         });
         let stamp = Stamp {

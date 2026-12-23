@@ -1048,7 +1048,9 @@ fn correct_faces(
         .collect();
     // Beside a wall almost parallel to the axis a raise climbs the wall, and each
     // round lifts the next stacked point below it: a 2 mm cliff of 0.025 mm levels
-    // needs about 80 rounds.
+    // needs about 80 rounds. Only triangles incident to a raised vertex change
+    // clearance from the previous round, so untouched triangles stay inactive.
+    let mut active = vec![true; surface.mesh.triangles.len()];
     for _ in 0..256 {
         if cancel.load(AtomicOrdering::Relaxed) {
             return Err(DesignError::Cancelled);
@@ -1057,7 +1059,11 @@ fn correct_faces(
             .mesh
             .triangles
             .par_iter()
-            .filter_map(|tri| {
+            .enumerate()
+            .filter_map(|(f, tri)| {
+                if !active[f] {
+                    return None;
+                }
                 let ids = tri.map(|i| i as usize);
                 let points = ids.map(|i| surface.mesh.positions[i]);
                 let gaps = ids.map(|i| surface.target_gaps[i]);
@@ -1200,8 +1206,11 @@ fn correct_faces(
             }
             return Ok(());
         }
-        for (point, raise) in surface.mesh.positions.iter_mut().zip(raises) {
-            *point += frame.w * raise;
+        for (point, raise) in surface.mesh.positions.iter_mut().zip(&raises) {
+            *point += frame.w * *raise;
+        }
+        for (f, tri) in surface.mesh.triangles.iter().enumerate() {
+            active[f] = tri.iter().any(|&v| raises[v as usize] > 0.0);
         }
     }
     Err(DesignError::RefinementLimit)
