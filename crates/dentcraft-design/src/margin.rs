@@ -35,6 +35,10 @@ const SECTORS: usize = 36;
 /// is often ragged or shows the neighbour's wall instead of this stump's.
 const MAX_EMPTY_SECTORS: usize = 12;
 const MAX_SECTOR_GAP: usize = 7;
+/// The same bounds for `MarginTracer::partial`, whose gaps the user closes by
+/// hand: ridges in at least a third of the sectors, no gap past a half turn.
+const PARTIAL_EMPTY_SECTORS: usize = 24;
+const PARTIAL_SECTOR_GAP: usize = 18;
 /// Waypoints a proposal may drop from its ridge ring when a leg cannot be
 /// routed, and the fewest it keeps.
 const MAX_DROPPED_WAYPOINTS: usize = 6;
@@ -47,6 +51,18 @@ const MIN_RING_WAYPOINTS: usize = 12;
 /// and an off-centre seed sees the far wall of a molar obliquely.
 const STEEP_WALL: (f64, f64) = (0.65, 0.5);
 const TAPERED_WALL: (f64, f64) = (0.9, 0.3);
+
+/// What a failed margin detection still found (see [`MarginTracer::partial`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PartialMargin {
+    /// Scan points on ridges, in order around the stump; at least 12.
+    pub points: Vec<DVec3>,
+    /// Indices `k` whose step to the next point (cyclic) crosses a gap too wide
+    /// for the automatic margin: where the user has to add points.
+    pub gaps: Vec<usize>,
+    /// Share of the directions around the stump that have a point, 0–1.
+    pub coverage: f64,
+}
 
 /// Closed curve: neither list repeats the first entry at the end.
 #[derive(Clone, Debug, PartialEq)]
@@ -690,6 +706,62 @@ impl MarginTracer {
             .unwrap_or(margin))
     }
 
+    /// The part of the margin a failed [`Self::propose`] could still see: ridge
+    /// points on the scan in order around the stump, one per 10° sector with
+    /// evidence, to be completed by hand. Sectors fused to a neighbour or
+    /// without a ridge are left out. It is a starting point, not a margin: gaps
+    /// may span up to a half turn and nothing certifies the loop through the
+    /// points. `None` when fewer than a third of the sectors show a ridge.
+    pub fn partial(&self, seed: DVec3, axis: DVec3) -> Option<PartialMargin> {
+        let axis = axis.try_normalize()?;
+        let seed_vertex = self.snap(seed).ok()?;
+        let component = self.component(seed_vertex);
+        let clicked = self.mesh.positions[seed_vertex as usize];
+        let top = self.stump_top(seed_vertex, axis, &component);
+        let mut best: Option<PartialMargin> = None;
+        for center in [clicked, top] {
+            for wall in [STEEP_WALL, TAPERED_WALL] {
+                let Ok(choices) =
+                    self.sector_choices(center, axis, &component, None, None, wall, true)
+                else {
+                    continue;
+                };
+                let Ok(ring) = join_ring_within(
+                    &choices,
+                    |i| self.ridge_strength[i as usize],
+                    PARTIAL_EMPTY_SECTORS,
+                    PARTIAL_SECTOR_GAP,
+                ) else {
+                    continue;
+                };
+                // The ring keeps sector order; look each vertex's sector up again.
+                let sectors: Vec<usize> = ring
+                    .iter()
+                    .filter_map(|&v| {
+                        let holds = |c: &&(usize, Vec<RingCandidate>)| c.1.iter().any(|p| p.0 == v);
+                        choices.iter().find(holds).map(|c| c.0)
+                    })
+                    .collect();
+                if best.as_ref().is_none_or(|b| ring.len() > b.points.len()) {
+                    best = Some(PartialMargin {
+                        points: ring
+                            .iter()
+                            .map(|&v| self.mesh.positions[v as usize])
+                            .collect(),
+                        gaps: (0..sectors.len())
+                            .filter(|&k| {
+                                let next = sectors[(k + 1) % sectors.len()];
+                                (next + SECTORS - sectors[k] - 1) % SECTORS + 1 > MAX_SECTOR_GAP
+                            })
+                            .collect(),
+                        coverage: ring.len() as f64 / SECTORS as f64,
+                    });
+                }
+            }
+        }
+        best
+    }
+
     /// The top of the stump under a click anywhere on it: the occlusal-most
     /// point reachable from the click without descending more than 0.5 mm,
     /// within 5 mm (then up the stump above it, when it stands higher), then
@@ -826,6 +898,23 @@ impl MarginTracer {
         guide: Option<&[DVec3]>,
         wall: (f64, f64),
     ) -> Result<Vec<u32>, DesignError> {
+        let choices = self.sector_choices(center, axis, component, band, guide, wall, false)?;
+        join_ring(&choices, |i| self.ridge_strength[i as usize])
+    }
+
+    /// The ridge candidates of every sector that has any, for `join_ring`. A
+    /// sector fused to a neighbour is an error, or left empty when `partial`.
+    #[allow(clippy::too_many_arguments)]
+    fn sector_choices(
+        &self,
+        center: DVec3,
+        axis: DVec3,
+        component: &[bool],
+        band: Option<f64>,
+        guide: Option<&[DVec3]>,
+        wall: (f64, f64),
+        partial: bool,
+    ) -> Result<Vec<(usize, Vec<RingCandidate>)>, DesignError> {
         let u = axis.any_orthonormal_vector();
         let v = axis.cross(u);
         // The scan's axial extent gives a conservative window, leaving its base
@@ -867,9 +956,12 @@ impl MarginTracer {
             if band.is_none() {
                 let angle = TAU * (index as f64 + 0.5) / SECTORS as f64;
                 let radial = u * angle.cos() + v * angle.sin();
-                let outline = self.wall_outline(center, axis, radial, depth_limit, wall);
+                let mut outline = self.wall_outline(center, axis, radial, depth_limit, wall);
                 if outline.is_some_and(|o| o.3) {
-                    return Err(DesignError::MarginDetect { stage: FUSED_STAGE });
+                    if !partial {
+                        return Err(DesignError::MarginDetect { stage: FUSED_STAGE });
+                    }
+                    outline = None;
                 }
                 if let Some((wall_radius, top, bottom, _)) = outline {
                     sector.retain(|&(_, r, d)| r <= wall_radius + 1.1 && d >= top && d <= bottom);
@@ -912,7 +1004,7 @@ impl MarginTracer {
                 choices.push((index, peaks));
             }
         }
-        join_ring(&choices, |i| self.ridge_strength[i as usize])
+        Ok(choices)
     }
 
     /// Follow the first surface seen from the stump axis down through the wall,
@@ -1346,14 +1438,24 @@ fn join_ring(
     choices: &[(usize, Vec<RingCandidate>)],
     strength: impl Fn(u32) -> f64,
 ) -> Result<Vec<u32>, DesignError> {
-    if choices.len() + MAX_EMPTY_SECTORS < SECTORS {
+    join_ring_within(choices, strength, MAX_EMPTY_SECTORS, MAX_SECTOR_GAP)
+}
+
+/// `join_ring` with its own bounds on empty sectors and on the widest gap.
+fn join_ring_within(
+    choices: &[(usize, Vec<RingCandidate>)],
+    strength: impl Fn(u32) -> f64,
+    max_empty: usize,
+    max_gap: usize,
+) -> Result<Vec<u32>, DesignError> {
+    if choices.len() + max_empty < SECTORS {
         return Err(DesignError::MarginDetect {
             stage: "too few directions around the seed show a margin ridge",
         });
     }
     let gap =
         |from: usize, to: usize| (choices[to].0 + SECTORS - choices[from].0 - 1) % SECTORS + 1;
-    if (0..choices.len()).any(|k| gap(k, (k + 1) % choices.len()) > MAX_SECTOR_GAP) {
+    if (0..choices.len()).any(|k| gap(k, (k + 1) % choices.len()) > max_gap) {
         return Err(DesignError::MarginDetect {
             stage: "a wide arc around the seed shows no margin ridge",
         });
@@ -1379,14 +1481,14 @@ fn join_ring(
         -(strength(p.0) / peak).min(1.0) - 0.6 * p.2
     };
     let n = choices.len();
-    let max_skips = n - (SECTORS - MAX_EMPTY_SECTORS);
+    let max_skips = n - (SECTORS - max_empty);
     let skip_cost = |skipped: usize| RING_SKIP_COST * skipped as f64;
     let mut best = f64::INFINITY;
     let mut ring = Vec::new();
-    // Every valid ring includes a sector below MAX_SECTOR_GAP: otherwise the
+    // Every valid ring includes a sector below max_gap: otherwise the
     // step from its last sector across the seam would be too long. Starting at
     // choice s skips the s choices before it.
-    for s in (0..n).take_while(|&s| choices[s].0 < MAX_SECTOR_GAP) {
+    for s in (0..n).take_while(|&s| choices[s].0 < max_gap) {
         for start in 0..choices[s].1.len() {
             // scores[k][j]: (skips, cost) of the cheapest chain from the start
             // ending at candidate j of choice k; previous[k][j] its predecessor.
@@ -1400,7 +1502,7 @@ fn join_ring(
                 previous[k] = vec![(0, 0); choices[k].1.len()];
                 for from in (s..k).rev() {
                     let steps = gap(from, k);
-                    if steps > MAX_SECTOR_GAP {
+                    if steps > max_gap {
                         break;
                     }
                     let skipped = k - from - 1;
@@ -1424,7 +1526,7 @@ fn join_ring(
             }
             for last in s + 1..n {
                 let steps = gap(last, s);
-                if steps > MAX_SECTOR_GAP {
+                if steps > max_gap {
                     continue;
                 }
                 for (end, &(skips, cost)) in scores[last].iter().enumerate() {
@@ -2494,6 +2596,51 @@ mod tests {
             tracer.propose(die.axis * 12.0, die.axis),
             Err(DesignError::MarginDetect { stage: FUSED_STAGE })
         );
+    }
+
+    /// A stump whose wall is cut away over an arc: too wide for the automatic
+    /// margin, but the rest of the finish line is kept for a hand trace.
+    #[test]
+    fn partial_keeps_the_finish_line_beside_a_wide_defect() {
+        let die = prepared_tooth(&ToothParams::default()).unwrap();
+        let whole = MarginTracer::new(Arc::new(die.mesh.clone())).unwrap();
+        let (seed, axis) = (die.axis * 12.0, die.axis);
+        let full = whole.partial(seed, axis).unwrap();
+        assert_eq!(full.points.len(), SECTORS);
+        assert!(full.gaps.is_empty() && full.coverage == 1.0);
+
+        // Remove every face below the top within 60° of +X.
+        let mut mesh = die.mesh.clone();
+        let positions = mesh.positions.clone();
+        mesh.triangles.retain(|t| {
+            let c = t.iter().map(|&v| positions[v as usize]).sum::<DVec3>() / 3.0;
+            c.z > 11.0 || c.y.atan2(c.x).abs() > 60f64.to_radians()
+        });
+        let tracer = MarginTracer::new(Arc::new(mesh)).unwrap();
+        assert!(matches!(
+            tracer.propose(seed, axis),
+            Err(DesignError::MarginDetect { .. })
+        ));
+        let partial = tracer.partial(seed, axis).unwrap();
+        assert!((20..=26).contains(&partial.points.len()), "{partial:?}");
+        assert_eq!(partial.gaps.len(), 1, "one gap: {partial:?}");
+        for p in &partial.points {
+            // The finish line: radius 4 at height 8.
+            assert!((p.truncate().length() - 4.0).abs() < 0.3 && (p.z - 8.0).abs() < 0.3);
+        }
+        // Nothing to offer on a flat plate.
+        let plate = TriMesh::new(
+            vec![
+                DVec3::ZERO,
+                DVec3::X * 20.0,
+                DVec3::new(20.0, 20.0, 0.0),
+                DVec3::Y * 20.0,
+            ],
+            vec![[0, 1, 2], [0, 2, 3]],
+        );
+        let plate = MarginTracer::new(Arc::new(plate)).unwrap();
+        assert!(plate.partial(DVec3::ZERO, DVec3::Z).is_none());
+        assert!(tracer.partial(seed, DVec3::ZERO).is_none());
     }
 
     #[test]
