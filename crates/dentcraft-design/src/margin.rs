@@ -255,6 +255,7 @@ impl MarginTracer {
     /// waypoint segment and on its side of the loop centre. Missing ridges use
     /// surface distance; excessive ridge detours fall back to the geodesic.
     /// Routing and projected-crossing errors identify a one-based waypoint leg.
+    /// The loop then settles on the crest of the edge it follows.
     pub fn trace(&self, clicks: &[DVec3]) -> Result<Margin, DesignError> {
         if clicks.len() < 3 {
             return Err(DesignError::InvalidMargin);
@@ -266,6 +267,7 @@ impl MarginTracer {
             }
         }
         let mut waypoints = Vec::with_capacity(clicks.len());
+        let mut snapped = Vec::with_capacity(clicks.len());
         let mut neighborhood = std::collections::HashSet::new();
         for &click in clicks {
             let v = self.snap(click)?;
@@ -293,9 +295,55 @@ impl MarginTracer {
                 }
             }
             waypoints.push(best.ok_or(DesignError::InvalidMargin)?);
+            snapped.push(v);
         }
         let cost = self.local_cost(neighborhood.into_iter());
-        self.connect(&waypoints, &cost)
+        // As in `propose_pass`: on a rough scan the cheapest legs overlap or leave
+        // the edge. Straighter legs are next, then the clicks themselves in place
+        // of the ridges near them, last without the clicks whose legs still cross.
+        let straighter: Vec<f64> = cost.iter().map(|c| c + STRAIGHTER_COST).collect();
+        let mut first = None;
+        for (waypoints, cost, drop) in [
+            (&waypoints, &cost, false),
+            (&waypoints, &straighter, false),
+            (&snapped, &straighter, false),
+            (&snapped, &straighter, true),
+        ] {
+            if drop && matches!(first, Some(Ok(_))) {
+                break;
+            }
+            let found = if drop {
+                self.connect_ring(waypoints, cost)
+            } else {
+                self.connect(waypoints, cost)
+            };
+            match found.map(|m| self.settled(&m).unwrap_or(m)) {
+                Ok(m) => {
+                    let on_edge = loop_axis(&m.points)
+                        .is_ok_and(|axis| self.off_edge(&m, axis) <= MAX_OFF_EDGE);
+                    if on_edge {
+                        return Ok(m);
+                    }
+                    if !drop && !matches!(first, Some(Ok(_))) {
+                        first = Some(Ok(m));
+                    }
+                }
+                Err(error) => {
+                    first.get_or_insert(Err(error));
+                }
+            }
+        }
+        first.unwrap_or(Err(DesignError::InvalidMargin))
+    }
+
+    /// A traced loop moved onto the crest of the finish line, as proposals are.
+    /// `None` when it has no crest to settle on or no longer makes a valid loop.
+    fn settled(&self, margin: &Margin) -> Option<Margin> {
+        let axis = loop_axis(&margin.points).ok()?;
+        let low_pass = |p: &[DVec3]| smooth::low_pass_on_surface(&self.mesh, &self.bvh, p, axis);
+        let smooth = low_pass(&margin.points)?;
+        let crest = crest::settle(&self.mesh, &self.bvh, &smooth)?;
+        self.follow(&low_pass(&crest)?).ok()
     }
 
     fn local_cost(&self, vertices: impl Iterator<Item = u32>) -> Vec<f64> {
@@ -2314,16 +2362,25 @@ mod tests {
             let error = hausdorff(&clean.margin, &margin.points);
             eprintln!("trace {finish:?}: Hausdorff {error:.6} mm");
             assert!(error <= 0.05, "trace Hausdorff {error}");
-            // A remote, extremely sharp component must not set ridge sharpness.
-            let mut distant = TriMesh::uv_sphere(0.001, 16, 10);
-            for v in &mut distant.positions {
-                *v += DVec3::splat(100.0);
-            }
-            let mut augmented = (*tracer.mesh).clone();
-            augmented.merge(&distant);
-            let other = MarginTracer::new(Arc::new(augmented)).unwrap();
-            let other_margin = other.trace(&clicks).unwrap();
-            assert!(hausdorff(&margin.points, &other_margin.points) < 1e-6);
+            // A remote, extremely sharp component must not set ridge sharpness: it
+            // changes no ridge and gives the same loop as a dull one. (Any added
+            // component reorders the BVH, which decides ties between the triangles
+            // around a crest point, so the loop without it differs within noise.)
+            let with_remote = |radius: f64| {
+                let mut distant = TriMesh::uv_sphere(radius, 16, 10);
+                for v in &mut distant.positions {
+                    *v += DVec3::splat(100.0);
+                }
+                let mut augmented = (*tracer.mesh).clone();
+                augmented.merge(&distant);
+                let other = MarginTracer::new(Arc::new(augmented)).unwrap();
+                let ridges = &other.ridge_strength[..tracer.ridge_strength.len()];
+                assert!(ridges == &tracer.ridge_strength[..]);
+                other.trace(&clicks).unwrap().points
+            };
+            let sharp = with_remote(0.001);
+            assert!(hausdorff(&sharp, &with_remote(1.0)) < 1e-6);
+            assert!(hausdorff(&margin.points, &sharp) < 0.02);
         }
     }
 

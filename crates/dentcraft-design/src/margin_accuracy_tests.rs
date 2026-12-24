@@ -276,6 +276,76 @@ fn proposed_margin_stays_on_a_noisy_gentle_finish_line() {
     assert!(failed.is_empty(), "off the edge:\n{}", failed.join("\n"));
 }
 
+/// Clicks a hand would make: `count` around the true line, up to `slip` mm off it.
+fn clicks(case: &Case, count: usize, slip: f64) -> Vec<DVec3> {
+    let mut rng = Lcg::new(0xc11c);
+    (0..count)
+        .map(|k| case.truth[k * case.truth.len() / count] + rng.unit_vec3() * (slip * rng.unit()))
+        .collect()
+}
+
+#[test]
+fn clicked_margin_settles_on_the_edge() {
+    for (turn, round, below, above, noise, count) in [
+        (90.0, 0.0, 0.2, 0.2, 0.0, 8),
+        (45.0, 0.0, 0.1, 0.1, 0.02, 24),
+        (90.0, 0.3, 0.1, 0.1, 0.0, 14),
+        // The strongest ridges led these legs off the edge, or across each other.
+        (25.0, 0.0, 0.2, 0.2, 0.02, 8),
+        (45.0, 0.5, 0.16, 0.08, 0.01, 24),
+        (25.0, 0.8, 0.16, 0.08, 0.02, 24),
+    ] {
+        let c = die(turn, round, below, above, noise);
+        let points = clicks(&c, count, 0.25);
+        let margin = MarginTracer::new(Arc::new(c.mesh))
+            .unwrap()
+            .trace(&points)
+            .unwrap_or_else(|e| panic!("{}: {e}", c.name));
+        let (mean, worst, _) = off(&margin.points, &c.truth);
+        assert!(
+            mean < 0.03 && worst < 0.1,
+            "{}, {count} clicks: {mean:.3} mean, {worst:.3} worst",
+            c.name
+        );
+    }
+}
+
+/// Error of hand-placed margins on the same combinations.
+#[test]
+#[ignore = "prints a table, asserts nothing"]
+fn survey_clicks() {
+    for (turn, round) in [
+        (90.0, 0.0),
+        (45.0, 0.0),
+        (25.0, 0.0),
+        (90.0, 0.3),
+        (45.0, 0.5),
+        (25.0, 0.8),
+    ] {
+        for (below, above) in [(0.1, 0.1), (0.16, 0.08), (0.2, 0.2)] {
+            for noise in [0.0, 0.01, 0.02] {
+                let c = die(turn, round, below, above, noise);
+                let points: Vec<_> = [8, 14, 24].iter().map(|&n| clicks(&c, n, 0.25)).collect();
+                let tracer = MarginTracer::new(Arc::new(c.mesh)).unwrap();
+                let mut line = format!("{:46}", c.name);
+                for p in points {
+                    line += &match tracer.trace(&p) {
+                        Ok(m) => {
+                            let (mean, worst, _) = off(&m.points, &c.truth);
+                            format!(
+                                " {}{mean:.3}/{worst:.3}",
+                                if worst > 0.12 { "!" } else { " " }
+                            )
+                        }
+                        Err(e) => format!(" REFUSED {e:?}"),
+                    };
+                }
+                eprintln!("{line}");
+            }
+        }
+    }
+}
+
 /// Error and time on all 72 combinations, for work on the search itself.
 #[test]
 #[ignore = "prints a table, asserts nothing"]
