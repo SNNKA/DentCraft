@@ -181,9 +181,8 @@ fn off(curve: &[DVec3], truth: &[DVec3]) -> (f64, f64, f64) {
 }
 
 /// Sharp and rounded edges, from a flat shoulder to nearly a feather edge, on
-/// even and uneven rows of triangles, with and without noise. Left out, as the
-/// ring search itself loses the edge there (before and after `crest`): 25 degree
-/// edges with noise, and a 45 degree edge rounded by 0.5 mm on 0.16/0.08 mm rows.
+/// even and uneven rows of triangles, with and without noise (gentle edges with
+/// noise have looser bounds and a test of their own).
 fn cases() -> Vec<Case> {
     let mut cases = vec![
         tooth(FinishLine::Shoulder, 0, 0.0),
@@ -201,9 +200,7 @@ fn cases() -> Vec<Case> {
         (25.0, 0.8),
     ] {
         for (below, above) in [(0.1, 0.1), (0.08, 0.16), (0.16, 0.08), (0.2, 0.2)] {
-            if (round, below) != (0.5, 0.16) {
-                cases.push(die(turn, round, below, above, 0.0));
-            }
+            cases.push(die(turn, round, below, above, 0.0));
         }
         if turn > 25.0 {
             cases.push(die(turn, round, 0.1, 0.1, 0.01));
@@ -247,4 +244,90 @@ fn settle_leaves_a_smooth_wall_alone() {
         })
         .collect();
     assert!(crest::settle(&mesh, &bvh, &ring).is_none());
+}
+
+/// Noise on the plain root used to win over a gentle finish line: the ring took
+/// ripples 3 mm below it for the apical ridge, or no ring joined at all.
+#[test]
+fn proposed_margin_stays_on_a_noisy_gentle_finish_line() {
+    let mut failed = Vec::new();
+    for (turn, round, below, above, noise) in [
+        (25.0, 0.0, 0.1, 0.1, 0.01),
+        (25.0, 0.0, 0.1, 0.1, 0.02),
+        (25.0, 0.0, 0.16, 0.08, 0.02),
+        (25.0, 0.8, 0.1, 0.1, 0.01),
+        (25.0, 0.8, 0.08, 0.16, 0.02),
+        (45.0, 0.0, 0.2, 0.2, 0.02),
+        (45.0, 0.5, 0.16, 0.08, 0.0),
+        (90.0, 0.3, 0.1, 0.1, 0.02),
+    ] {
+        let case = die(turn, round, below, above, noise);
+        let tracer = MarginTracer::new(Arc::new(case.mesh)).unwrap();
+        match tracer.propose(case.seed, DVec3::Z) {
+            Ok(margin) => {
+                let (mean, worst, _) = off(&margin.points, &case.truth);
+                if mean > 0.03 || worst > 0.12 {
+                    failed.push(format!("{}: mean {mean:.3} worst {worst:.3}", case.name));
+                }
+            }
+            Err(error) => failed.push(format!("{}: {error}", case.name)),
+        }
+    }
+    assert!(failed.is_empty(), "off the edge:\n{}", failed.join("\n"));
+}
+
+/// Error and time on all 72 combinations, for work on the search itself.
+#[test]
+#[ignore = "prints a table, asserts nothing"]
+fn survey() {
+    let mut l = Vec::new();
+    for (turn, round) in [
+        (90.0, 0.0),
+        (45.0, 0.0),
+        (25.0, 0.0),
+        (90.0, 0.3),
+        (45.0, 0.5),
+        (25.0, 0.8),
+    ] {
+        for (below, above) in [(0.1, 0.1), (0.08, 0.16), (0.16, 0.08), (0.2, 0.2)] {
+            for noise in [0.0, 0.01, 0.02] {
+                l.push((turn, round, below, above, noise));
+            }
+        }
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let out = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for _ in 0..6 {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(&(t, r, b, a, n)) = l.get(i) else {
+                        return;
+                    };
+                    let c = die(t, r, b, a, n);
+                    let t0 = std::time::Instant::now();
+                    let tracer = MarginTracer::new(Arc::new(c.mesh)).unwrap();
+                    let line = match tracer.propose(c.seed, DVec3::Z) {
+                        Ok(m) => {
+                            let (mean, worst, h) = off(&m.points, &c.truth);
+                            format!(
+                                "{} {:44} {mean:.3} {worst:.3} {h:+.2} {:?}",
+                                if worst > 0.1 { "BAD" } else { "ok " },
+                                c.name,
+                                t0.elapsed()
+                            )
+                        }
+                        Err(e) => format!("BAD {:44} {e}", c.name),
+                    };
+                    out.lock().unwrap().push((i, line));
+                }
+            });
+        }
+    });
+    let mut out = out.into_inner().unwrap();
+    out.sort();
+    for (_, l) in out {
+        eprintln!("{l}");
+    }
 }

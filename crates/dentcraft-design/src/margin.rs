@@ -50,6 +50,19 @@ const PARTIAL_SECTOR_GAP: usize = 18;
 /// routed, and the fewest it keeps.
 const MAX_DROPPED_WAYPOINTS: usize = 6;
 const MIN_RING_WAYPOINTS: usize = 12;
+/// Smallest convex turn of the surface, averaged over half a millimetre either
+/// side, of a ridge a proposal may follow. Scan noise on a plain wall turns a
+/// few degrees at this scale, the gentlest finish lines some 25.
+const MIN_FOLD_DEG: f64 = 9.0;
+
+/// The largest share of a proposed loop off any such fold before other passes are
+/// tried; the loop is still returned when none does better.
+const MAX_OFF_EDGE: f64 = 0.1;
+
+/// Added to every vertex cost (ridge 0, plain surface 1) when a ring is routed
+/// again with straighter legs.
+const STRAIGHTER_COST: f64 = 0.3;
+
 /// What counts as stump wall in a proposal's first pass: the largest
 /// |normal . axis| and the smallest outward |normal . radial| of the wall hits.
 /// A proposal first asks for a steep wall, as on intraoral scans. When that
@@ -568,7 +581,8 @@ impl MarginTracer {
     /// seed's axis line near one wall. A loop found from the stump top must
     /// also enclose the click, so a click on the gum or low on a wall never
     /// returns a neighbour's margin. Failures return the first pass's
-    /// `MarginDetect`, naming the stage that gave up.
+    /// `MarginDetect`, naming the stage that gave up. A loop with a long part off
+    /// any convex fold is returned only when no other pass finds a better one.
     pub fn propose(&self, seed: DVec3, axis: DVec3) -> Result<Margin, DesignError> {
         self.propose_pass(seed, axis).map(|(margin, _)| margin)
     }
@@ -595,34 +609,63 @@ impl MarginTracer {
         ];
         let mut top = None;
         let mut first_error = None;
-        for (pass, (wall, recentre)) in attempts.into_iter().enumerate() {
+        let mut doubtful = None;
+        // On a rough scan the cheapest path between two ridge points zigzags and
+        // overlaps itself at the joints. When every pass fails, all are tried
+        // again with straighter legs.
+        let rounds = [0.0, STRAIGHTER_COST];
+        for (length_cost, (pass, (wall, recentre))) in rounds
+            .into_iter()
+            .flat_map(|c| attempts.into_iter().enumerate().map(move |a| (c, a)))
+        {
             let center = if recentre {
                 let top = *top.get_or_insert_with(|| self.stump_top(seed_vertex, axis, &component));
                 if top.distance_squared(clicked) < 0.1 * 0.1 {
                     // Same centre as the passes before: nothing new to try.
-                    break;
+                    continue;
                 }
                 top
             } else {
                 clicked
             };
             let enclose = recentre.then_some(clicked);
-            match self.propose_with_wall(center, enclose, axis, &component, wall) {
+            match self.propose_with_wall(center, enclose, axis, &component, wall, length_cost) {
                 Err(DesignError::MarginDetect { stage }) if stage == FUSED_STAGE => {
                     return Err(DesignError::MarginDetect { stage });
                 }
                 Err(error @ DesignError::MarginDetect { .. }) => {
                     first_error.get_or_insert(error);
                 }
-                result => return result.map(|margin| (margin, pass)),
+                Err(error) => return Err(error),
+                Ok(margin) if self.off_edge(&margin, axis) <= MAX_OFF_EDGE => {
+                    return Ok((margin, pass));
+                }
+                // Part of the ring was bridged off the finish line, over the
+                // gum or the root: another pass may see all of it.
+                Ok(margin) => {
+                    doubtful.get_or_insert((margin, pass));
+                }
             }
         }
-        Err(first_error.expect("the first attempt always runs"))
+        doubtful.ok_or_else(|| first_error.expect("the first attempt always runs"))
+    }
+
+    /// Share of the loop that does not lie on a convex fold of the scan.
+    fn off_edge(&self, margin: &Margin, axis: DVec3) -> f64 {
+        let points = &margin.points;
+        let center = points.iter().sum::<DVec3>() / points.len() as f64;
+        let samples: Vec<_> = points.iter().step_by(3).collect();
+        let off = samples
+            .iter()
+            .filter(|p| self.fold_deg(***p, center, axis) < MIN_FOLD_DEG)
+            .count();
+        off as f64 / samples.len() as f64
     }
 
     /// One detection pass around `center`, a surface point of `component`
     /// (`axis` normalized). `enclose`, when set, is a point the loop must also
-    /// enclose: the click, when `center` is not the click.
+    /// enclose: the click, when `center` is not the click. `length_cost` is added
+    /// to every vertex cost of the routes between ridge points.
     fn propose_with_wall(
         &self,
         center: DVec3,
@@ -630,6 +673,7 @@ impl MarginTracer {
         axis: DVec3,
         component: &[bool],
         wall: (f64, f64),
+        length_cost: f64,
     ) -> Result<Margin, DesignError> {
         let first = self.sector_ridges(center, axis, component, None, None, wall)?;
         let first_cost = self.local_cost(
@@ -647,6 +691,7 @@ impl MarginTracer {
                 })
                 .map(|(i, _)| i as u32),
         );
+        let first_cost: Vec<f64> = first_cost.iter().map(|c| c + length_cost).collect();
         let first_margin =
             self.connect_ring(&first, &first_cost)
                 .map_err(|_| DesignError::MarginDetect {
@@ -692,7 +737,11 @@ impl MarginTracer {
                     && !self.adjacency.is_boundary(*i as u32)
             })
             .map(|(i, _)| i as u32);
-        let cost = self.local_cost(local);
+        let cost: Vec<f64> = self
+            .local_cost(local)
+            .iter()
+            .map(|c| c + length_cost)
+            .collect();
         let margin = self
             .connect_ring(&second, &cost)
             .map_err(|_| DesignError::MarginDetect {
@@ -1006,20 +1055,75 @@ impl MarginTracer {
             sector.sort_by(|a, b| {
                 self.ridge_strength[b.0 as usize].total_cmp(&self.ridge_strength[a.0 as usize])
             });
+            // The apical preference of `join_ring` must not reach a ripple on the
+            // root below a gentle finish line: only real folds compete.
             let mut peaks: Vec<(u32, f64, f64)> = Vec::new();
+            let mut flat: Vec<(u32, f64, f64)> = Vec::new();
             for &p in sector.iter() {
-                if peaks.iter().all(|q| (p.1 - q.1).hypot(p.2 - q.2) > 0.35) {
-                    peaks.push(p);
+                if peaks
+                    .iter()
+                    .chain(&flat)
+                    .all(|q| (p.1 - q.1).hypot(p.2 - q.2) > 0.35)
+                {
+                    if self.fold_deg(self.mesh.positions[p.0 as usize], center, axis)
+                        >= MIN_FOLD_DEG
+                    {
+                        peaks.push(p);
+                    } else {
+                        flat.push(p);
+                    }
                 }
                 if peaks.len() == 24 {
                     break;
                 }
+            }
+            if peaks.is_empty() {
+                flat.truncate(24);
+                peaks = flat;
             }
             if !peaks.is_empty() {
                 choices.push((index, peaks));
             }
         }
         Ok(choices)
+    }
+
+    /// Convex turn (degrees, negative when concave) of the surface across the
+    /// horizontal through surface point `p`, between the mean normals of a patch
+    /// above and one below it.
+    fn fold_deg(&self, p: DVec3, center: DVec3, axis: DVec3) -> f64 {
+        const ALONG: [f64; 5] = [-0.3, -0.15, 0.0, 0.15, 0.3];
+        const ACROSS: [f64; 5] = [0.2, 0.3, 0.4, 0.5, 0.6];
+        let turn = || {
+            let radial = (p - center).reject_from_normalized(axis).try_normalize()?;
+            let tangent = axis.cross(radial);
+            let normal = |q: DVec3| {
+                let hit = self.bvh.closest_point(&self.mesh, q)?;
+                self.mesh
+                    .triangle_cross(hit.triangle as usize)
+                    .try_normalize()
+            };
+            let mut across = tangent.cross(radial);
+            let mut turn = 0.0;
+            // The second round looks along the surface itself, not the axis.
+            for _ in 0..2 {
+                let side = |sign: f64| {
+                    ACROSS
+                        .iter()
+                        .flat_map(|&s| ALONG.iter().map(move |&t| (s, t)))
+                        .filter_map(|(s, t)| normal(p + across * (sign * s) + tangent * t))
+                        .sum::<DVec3>()
+                        .reject_from_normalized(tangent)
+                        .try_normalize()
+                };
+                let (a, b) = (side(1.0)?, side(-1.0)?);
+                let up = (a + b).try_normalize()?;
+                across = tangent.cross(up);
+                turn = (a - b).dot(across).signum() * a.dot(b).clamp(-1.0, 1.0).acos().to_degrees();
+            }
+            Some(turn)
+        };
+        turn().unwrap_or(0.0)
     }
 
     /// Follow the first surface seen from the stump axis down through the wall,
