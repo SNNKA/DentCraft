@@ -25,6 +25,10 @@ const FUSED_BAND_STEPS: usize = 3;
 /// since no pass or centre can find a margin between fused teeth.
 const FUSED_STAGE: &str = "the stump wall opens into a neighbouring tooth (fused contact)";
 
+/// Detection stages of a ring of ridges that was found but not routed.
+const UNROUTED_FIRST: &str = "no surface route joins the first ring of ridges";
+const UNROUTED_REFINED: &str = "no surface route joins the refined ring of ridges";
+
 /// Plausible 3D perimeter range (in millimetres) for a single-tooth preparation
 /// margin. Large scalloped maxillary molars routinely reach 46–52 mm in 3D,
 /// while runaway multi-tooth loops exceed 60 mm.
@@ -611,13 +615,17 @@ impl MarginTracer {
         let mut first_error = None;
         let mut doubtful = None;
         // On a rough scan the cheapest path between two ridge points zigzags and
-        // overlaps itself at the joints. When every pass fails, all are tried
-        // again with straighter legs.
+        // overlaps itself at the joints. When every pass fails, those that had a
+        // ring and could not route it are tried again with straighter legs.
+        let mut unrouted = [false; 4];
         let rounds = [0.0, STRAIGHTER_COST];
         for (length_cost, (pass, (wall, recentre))) in rounds
             .into_iter()
             .flat_map(|c| attempts.into_iter().enumerate().map(move |a| (c, a)))
         {
+            if length_cost > 0.0 && (doubtful.is_some() || !unrouted[pass]) {
+                continue;
+            }
             let center = if recentre {
                 let top = *top.get_or_insert_with(|| self.stump_top(seed_vertex, axis, &component));
                 if top.distance_squared(clicked) < 0.1 * 0.1 {
@@ -633,8 +641,9 @@ impl MarginTracer {
                 Err(DesignError::MarginDetect { stage }) if stage == FUSED_STAGE => {
                     return Err(DesignError::MarginDetect { stage });
                 }
-                Err(error @ DesignError::MarginDetect { .. }) => {
-                    first_error.get_or_insert(error);
+                Err(DesignError::MarginDetect { stage }) => {
+                    unrouted[pass] |= stage == UNROUTED_FIRST || stage == UNROUTED_REFINED;
+                    first_error.get_or_insert(DesignError::MarginDetect { stage });
                 }
                 Err(error) => return Err(error),
                 Ok(margin) if self.off_edge(&margin, axis) <= MAX_OFF_EDGE => {
@@ -695,7 +704,7 @@ impl MarginTracer {
         let first_margin =
             self.connect_ring(&first, &first_cost)
                 .map_err(|_| DesignError::MarginDetect {
-                    stage: "no surface route joins the first ring of ridges",
+                    stage: UNROUTED_FIRST,
                 })?;
         let points = first_margin.points;
         let centroid = points.iter().sum::<DVec3>() / points.len() as f64;
@@ -745,7 +754,7 @@ impl MarginTracer {
         let margin = self
             .connect_ring(&second, &cost)
             .map_err(|_| DesignError::MarginDetect {
-                stage: "no surface route joins the refined ring of ridges",
+                stage: UNROUTED_REFINED,
             })?;
         validate_proposal(&margin, center, axis).map_err(|_| DesignError::MarginDetect {
             stage: "the margin is not a simple 8-55 mm loop around the seed",
