@@ -310,6 +310,33 @@ fn clicked_margin_settles_on_the_edge() {
     }
 }
 
+/// Clicks alternating above and below the edge: their legs share the way to it.
+#[test]
+fn clicks_on_both_sides_of_the_edge_settle_on_it() {
+    let mut failed = Vec::new();
+    for (turn, round) in [(90.0, 0.0), (90.0, 0.3), (45.0, 0.5), (25.0, 0.8)] {
+        for (noise, count) in [(0.0, 12), (0.02, 12), (0.01, 24), (0.02, 24)] {
+            let c = die(turn, round, 0.16, 0.08, noise);
+            let points: Vec<_> = (0..count)
+                .map(|k| {
+                    let side = if k % 2 == 0 { 0.2 } else { -0.2 };
+                    c.truth[k * c.truth.len() / count] + DVec3::Z * side
+                })
+                .collect();
+            match MarginTracer::new(Arc::new(c.mesh)).unwrap().trace(&points) {
+                Ok(m) => {
+                    let (mean, worst, _) = off(&m.points, &c.truth);
+                    if mean >= 0.04 || worst >= 0.12 {
+                        failed.push(format!("{} {count}: {mean:.3}/{worst:.3}", c.name));
+                    }
+                }
+                Err(e) => failed.push(format!("{} {count}: {e}", c.name)),
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
 /// Error of hand-placed margins on the same combinations.
 #[test]
 #[ignore = "prints a table, asserts nothing"]

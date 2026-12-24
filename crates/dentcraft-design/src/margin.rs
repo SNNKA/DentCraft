@@ -300,14 +300,25 @@ impl MarginTracer {
         let cost = self.local_cost(neighborhood.into_iter());
         // As in `propose_pass`: on a rough scan the cheapest legs overlap or leave
         // the edge. Straighter legs are next, then the clicks themselves in place
-        // of the ridges near them, last without the clicks whose legs still cross.
+        // of the ridges near them. Legs of clicks beside the edge can still share
+        // the way to it and back: last, the shortest legs, which the crest then
+        // moves onto the edge, without the clicks whose legs cross even so, or
+        // through every second one of many.
         let straighter: Vec<f64> = cost.iter().map(|c| c + STRAIGHTER_COST).collect();
+        let shortest = vec![1.0; cost.len()];
+        let every = if snapped.len() >= MIN_RING_WAYPOINTS {
+            2
+        } else {
+            1
+        };
+        let thinned: Vec<u32> = snapped.iter().copied().step_by(every).collect();
         let mut first = None;
         for (waypoints, cost, drop) in [
             (&waypoints, &cost, false),
             (&waypoints, &straighter, false),
             (&snapped, &straighter, false),
-            (&snapped, &straighter, true),
+            (&snapped, &shortest, true),
+            (&thinned, &shortest, true),
         ] {
             if drop && matches!(first, Some(Ok(_))) {
                 break;
